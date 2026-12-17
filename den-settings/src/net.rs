@@ -4,12 +4,12 @@ use super::*;
 use std::process::{Command, Stdio};
 
 /// Re-fetch and redraw a live page.
-type Reload = Rc<dyn Fn()>;
+pub(crate) type Reload = Rc<dyn Fn()>;
 
 // ---------- running commands ----------
 
 /// Run a program; Ok(stdout) on success, else Err(its stderr, or why it could not start).
-fn cmd(prog: &str, args: &[&str], input: Option<&str>) -> Result<String, String> {
+pub(crate) fn cmd(prog: &str, args: &[&str], input: Option<&str>) -> Result<String, String> {
     let mut child = Command::new(prog)
         .args(args)
         .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
@@ -31,7 +31,7 @@ fn cmd(prog: &str, args: &[&str], input: Option<&str>) -> Result<String, String>
 }
 
 /// Run each step in order off the main thread; show the first failure, then reload the page.
-fn act(steps: Vec<Vec<String>>, input: Option<String>, reload: &Reload) {
+pub(crate) fn act(steps: Vec<Vec<String>>, input: Option<String>, reload: &Reload) {
     let reload = reload.clone();
     glib::spawn_future_local(async move {
         let result = gtk::gio::spawn_blocking(move || {
@@ -50,11 +50,11 @@ fn act(steps: Vec<Vec<String>>, input: Option<String>, reload: &Reload) {
     });
 }
 
-fn step(prog: &str, args: &[&str]) -> Vec<String> {
+pub(crate) fn step(prog: &str, args: &[&str]) -> Vec<String> {
     std::iter::once(prog).chain(args.iter().copied()).map(str::to_owned).collect()
 }
 
-fn active_window() -> Option<gtk::Window> {
+pub(crate) fn active_window() -> Option<gtk::Window> {
     gtk::gio::Application::default().and_downcast::<gtk::Application>()?.active_window()
 }
 
@@ -98,7 +98,7 @@ impl<T: Send + 'static> Live<T> {
 }
 
 /// A page filled by `render(fetch())`, fetched again each time it is shown.
-fn live<T: Send + 'static>(fetch: fn() -> T, render: fn(T, &Reload) -> Vec<gtk::Widget>) -> (gtk::ScrolledWindow, Reload) {
+pub(crate) fn live<T: Send + 'static>(fetch: fn() -> T, render: fn(T, &Reload) -> Vec<gtk::Widget>) -> (gtk::ScrolledWindow, Reload) {
     let l = Rc::new(Live { page: vbox(16, "content"), busy: Cell::new(false), again: Cell::new(false), fetch, render });
     let sw = scrolled(&l.page);
     let reload: Reload = {
@@ -112,13 +112,13 @@ fn live<T: Send + 'static>(fetch: fn() -> T, render: fn(T, &Reload) -> Vec<gtk::
 
 // ---------- row helpers ----------
 
-fn clickable(w: gtk::Box, name: &str, f: impl Fn() + 'static) -> gtk::Widget {
+pub(crate) fn clickable(w: gtk::Box, name: &str, f: impl Fn() + 'static) -> gtk::Widget {
     let b = button(&w, name, "action-row");
     b.connect_clicked(move |_| f());
     b.upcast()
 }
 
-fn toggle_row(text: &str, sub: Option<&str>, on: bool, f: impl Fn(bool) + 'static) -> gtk::Widget {
+pub(crate) fn toggle_row(text: &str, sub: Option<&str>, on: bool, f: impl Fn(bool) + 'static) -> gtk::Widget {
     let sw = switch(text, on);
     sw.connect_state_set(move |_, state| {
         f(state);
@@ -127,26 +127,28 @@ fn toggle_row(text: &str, sub: Option<&str>, on: bool, f: impl Fn(bool) + 'stati
     line(text, sub, None, false, Some(sw.upcast())).upcast()
 }
 
-fn info_row(text: &str, value: &str) -> gtk::Widget {
+pub(crate) fn info_row(text: &str, value: &str) -> gtk::Widget {
     line(text, None, None, false, Some(label(value, "value").upcast())).upcast()
 }
 
-fn action_row(text: &str, f: impl Fn() + 'static) -> gtk::Widget {
+pub(crate) fn action_row(text: &str, f: impl Fn() + 'static) -> gtk::Widget {
     clickable(line(text, None, None, true, None), text, f)
 }
 
-fn status_row(text: &str, sub: Option<&str>, icon: Option<(&str, &str)>, value: &str, ok: bool) -> gtk::Box {
+pub(crate) fn status_row(text: &str, sub: Option<&str>, icon: Option<(&str, &str)>, value: &str, ok: bool) -> gtk::Box {
     line(text, sub, icon, false, Some(status_mark(value, ok).upcast()))
 }
 
-/// A small modal asking for a password, and for the network name when `ask_name`.
-fn ask_password(title: &str, ask_name: bool, on_ok: impl Fn(String, String) + 'static) {
+/// A small modal asking for a password, and for a name too when `name_hint` is given (its placeholder).
+pub(crate) fn ask_password(title: &str, name_hint: Option<&str>, ok_label: &str, on_ok: impl Fn(String, String) + 'static) {
+    let ask_name = name_hint.is_some();
     let win = gtk::Window::builder().modal(true).title(title).default_width(360).resizable(false).css_classes(["settings"]).build();
     win.set_transient_for(active_window().as_ref());
     let body = vbox(12, "dialog");
     body.append(&label(title, "section-title"));
-    let name = gtk::Entry::builder().placeholder_text("Netwerknaam").build();
-    name.update_property(&[gtk::accessible::Property::Label("Netwerknaam")]);
+    let hint = name_hint.unwrap_or_default();
+    let name = gtk::Entry::builder().placeholder_text(hint).build();
+    name.update_property(&[gtk::accessible::Property::Label(hint)]);
     if ask_name {
         body.append(&name);
     }
@@ -156,7 +158,7 @@ fn ask_password(title: &str, ask_name: bool, on_ok: impl Fn(String, String) + 's
     let buttons = hbox(8, "");
     buttons.set_halign(Align::End);
     let cancel = button(&label("Annuleren", ""), "Annuleren", "pill");
-    let ok = button(&label("Verbinden", ""), "Verbinden", "pill");
+    let ok = button(&label(ok_label, ""), ok_label, "pill");
     buttons.append(&cancel);
     buttons.append(&ok);
     body.append(&buttons);
@@ -316,7 +318,7 @@ fn wifi_render(d: WifiData, reload: &Reload) -> Vec<gtk::Widget> {
             clickable(row, &n.ssid, move || {
                 if secure {
                     let (r, ssid) = (r.clone(), ssid.clone());
-                    ask_password(&format!("Wachtwoord voor “{ssid}”"), false, move |_, pw| wifi_connect(&ssid, Some(pw), false, &r));
+                    ask_password(&format!("Wachtwoord voor “{ssid}”"), None, "Verbinden", move |_, pw| wifi_connect(&ssid, Some(pw), false, &r));
                 } else {
                     wifi_connect(&ssid, None, false, &r);
                 }
@@ -326,7 +328,7 @@ fn wifi_render(d: WifiData, reload: &Reload) -> Vec<gtk::Widget> {
     let r = reload.clone();
     others.push(action_row("Ander netwerk…", move || {
         let r = r.clone();
-        ask_password("Verbinden met verborgen netwerk", true, move |ssid, pw| wifi_connect(&ssid, Some(pw), true, &r));
+        ask_password("Verbinden met verborgen netwerk", Some("Netwerknaam"), "Verbinden", move |ssid, pw| wifi_connect(&ssid, Some(pw), true, &r));
     }));
     out.push(section(Some("Andere netwerken"), others).upcast());
     out

@@ -10,6 +10,7 @@ use std::rc::Rc;
 use den_ipc::{Command as DenCommand, ScreenInfo, State};
 
 mod net;
+mod pages;
 
 /// Accent swatches: (name, colour). The first is Den's own.
 const ACCENTS: [(&str, &str); 6] = [
@@ -29,11 +30,12 @@ const THEMES: [(&str, &str, &str, &str, bool); 3] = [
     ("Automatisch", "#13201c", "#5a625f", "rgba(255, 255, 255, 0.35)", true),
 ];
 
-const EFFECTS: [(&str, bool); 4] = [
-    ("Transparantie en blur", true),
-    ("Animaties", true),
-    ("Vensterschaduwen", true),
-    ("Verminder beweging", false),
+/// (label, settings key); Verminder beweging goes to Den directly.
+const EFFECTS: [(&str, &str); 4] = [
+    ("Transparantie en blur", "effects.blur"),
+    ("Animaties", "effects.animations"),
+    ("Vensterschaduwen", "effects.shadows"),
+    ("Verminder beweging", ""),
 ];
 
 /// Wallpapers: (name, base, lower-left glow, upper-right glow).
@@ -67,14 +69,9 @@ mod ic {
     pub const VPN: &str = "M12 3l7 3v5c0 4.5-3 8-7 10-4-2-7-5.5-7-10V6zM9.5 12l2 2 3.5-4";
     pub const PHONE: &str = "M8 3h8v18H8zM11 18h2";
     pub const HEAD: &str = "M4 15v-3a8 8 0 0 1 16 0v3M4 15h3v5H4zM17 15h3v5h-3z";
-    pub const MAIL: &str = "M4 6h16v12H4zM4 7l8 6 8-6";
-    pub const CHAT: &str = "M5 5h14v10H9l-4 4z";
-    pub const CAL: &str = "M4 6h16v14H4zM4 10h16M8 3v4M16 3v4";
-    pub const TERM: &str = "M5 8l4 4-4 4M12 16h7";
     pub const MIC: &str = "M12 3a3 3 0 0 1 3 3v5a3 3 0 0 1-6 0V6a3 3 0 0 1 3-3M6 11a6 6 0 0 0 12 0M12 17v4";
     pub const CAM: &str = "M3 7h12v10H3zM15 10l6-3v10l-6-3";
     pub const PIN: &str = "M12 21s-7-6-7-11a7 7 0 0 1 14 0c0 5-7 11-7 11M12 7.5a2.5 2.5 0 1 0 0 5a2.5 2.5 0 1 0 0-5";
-    pub const REC: &str = "M3 5h18v13H3zM12 9a2.5 2.5 0 1 0 0 5a2.5 2.5 0 1 0 0-5";
     pub const FINGER: &str = "M7 13.5V12a5 5 0 0 1 10 0v2a19 19 0 0 1-.5 4.5M8.5 19.5a12 12 0 0 0 1.5-6V12a2 2 0 0 1 4 0v1.5a15 15 0 0 1-1 5.5";
     pub const DISK: &str = "M3 14h18v5H3zM5 14l2-9h10l2 9M17 16.5h.01";
     pub const CLOCK: &str = "M12 3a9 9 0 1 0 0 18a9 9 0 1 0 0-18M12 7v5l3 2";
@@ -99,203 +96,15 @@ const NAV: &[&[(&str, &str, &str)]] = &[
     &[("Toetsenbord", "#5b6461", ic::KBD), ("Muis en touchpad", "#5b6461", ic::MOUSE)],
 ];
 
-// ---------- page data ----------
-
-#[derive(Clone, Copy)]
-enum Kind {
-    Toggle(bool),
-    Value(&'static str),
-    Status(&'static str, bool),
-    Popup(&'static str),
-    Slider(f64),
-    Seg(&'static [&'static str], usize),
-    Button,
-    User,
-    Wallpapers,
-    Displays,
-}
-
-/// One row of a settings card, as the design's table describes it.
-#[derive(Clone, Copy)]
-struct R {
-    kind: Kind,
-    label: &'static str,
-    sub: Option<&'static str>,
-    icon: Option<(&'static str, &'static str)>,
-}
-
-impl R {
-    fn sub(mut self, s: &'static str) -> Self {
-        self.sub = Some(s);
-        self
-    }
-    fn icon(mut self, d: &'static str, tile: &'static str) -> Self {
-        self.icon = Some((d, tile));
-        self
-    }
-}
-
-fn r(kind: Kind, label: &'static str) -> R {
-    R { kind, label, sub: None, icon: None }
-}
-fn t(label: &'static str, on: bool) -> R { r(Kind::Toggle(on), label) }
-fn v(label: &'static str, value: &'static str) -> R { r(Kind::Value(value), label) }
-fn st(label: &'static str, value: &'static str, ok: bool) -> R { r(Kind::Status(value, ok), label) }
-fn p(label: &'static str, value: &'static str) -> R { r(Kind::Popup(value), label) }
-fn s(label: &'static str, pct: f64) -> R { r(Kind::Slider(pct), label) }
-fn g(label: &'static str, opts: &'static [&'static str], sel: usize) -> R { r(Kind::Seg(opts, sel), label) }
-fn b(label: &'static str) -> R { r(Kind::Button, label) }
-
-/// (icon, tile colour, title, subtitle)
-type Hero = (&'static str, &'static str, &'static str, &'static str);
-type Section = (Option<&'static str>, Vec<R>);
-
-/// Values read from this machine; everything else is the design's.
-struct Sys {
-    host: &'static str,
-    kernel: &'static str,
-    storage: &'static str,
-    user: &'static str,
-}
-
-impl Sys {
-    fn read() -> Self {
-        let real = glib::real_name().to_string_lossy().into_owned();
-        let name = if real.is_empty() || real == "Unknown" { glib::user_name().to_string_lossy().into_owned() } else { real };
-        let user = name.split_whitespace().next().unwrap_or(&name).to_owned();
-        let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default().trim().to_owned();
-        let storage = output("df", &["-h", "--output=used,size", "/"])
-            .and_then(|o| o.lines().nth(1).map(|l| l.split_whitespace().collect::<Vec<_>>().join(" van ")))
-            .unwrap_or_default();
-        // Read once at start-up and kept for the whole run, so leaking is fine.
-        Sys {
-            host: glib::host_name().to_string().leak(),
-            kernel: kernel.leak(),
-            storage: storage.leak(),
-            user: user.leak(),
-        }
-    }
+fn user_name() -> String {
+    let real = glib::real_name().to_string_lossy().into_owned();
+    let name = if real.is_empty() || real == "Unknown" { glib::user_name().to_string_lossy().into_owned() } else { real };
+    name.split_whitespace().next().unwrap_or(&name).to_owned()
 }
 
 fn output(cmd: &str, args: &[&str]) -> Option<String> {
     let o = std::process::Command::new(cmd).args(args).output().ok()?;
     o.status.success().then(|| String::from_utf8_lossy(&o.stdout).into_owned())
-}
-
-// shortcut: sound and the other pages without a backend show the design's sample data and their controls change nothing yet; hook each to its backend (wpctl, …) as it gets built.
-fn pages(sys: &Sys) -> Vec<(&'static str, Option<Hero>, Vec<Section>)> {
-    let leak = |s: String| -> &'static str { s.leak() };
-    vec![
-        // Live pages, built in net.rs.
-        ("Wifi", None, vec![]),
-        ("Bluetooth", None, vec![]),
-        ("Netwerk", None, vec![]),
-        ("Meldingen", Some((ic::BELL, "#c8423b", "Meldingen", "Kies hoe en wanneer apps je iets laten weten")), vec![
-            (None, vec![p("Voorbeelden tonen", "Na ontgrendelen"), t("Meldingen op vergrendelscherm", true), t("Meldingen bij scherm delen", false)]),
-            (Some("Apps"), vec![
-                v("Mail", "Banners, geluid").icon(ic::MAIL, "#2f78b5"),
-                v("Berichten", "Banners, geluid").icon(ic::CHAT, "#2e8a5e"),
-                v("Agenda", "Meldingen").icon(ic::CAL, "#c8423b"),
-                v("Terminal", "Uit").icon(ic::TERM, "#151a19"),
-                v("Den Welcome", "Banners").icon(ic::LOOK, "#1d2321"),
-            ]),
-        ]),
-        ("Geluid", Some((ic::SOUND, "#b8304f", "Geluid", "Ingebouwde luidsprekers")), vec![
-            (Some("Uitvoer"), vec![p("Apparaat", "Ingebouwde luidsprekers"), s("Volume", 45.0), s("Balans", 50.0)]),
-            (Some("Invoer"), vec![p("Apparaat", "Ingebouwde microfoon"), s("Invoerniveau", 62.0)]),
-            (Some("Systeemgeluiden"), vec![p("Waarschuwingsgeluid", "Druppel"), t("Geluid bij volume wijzigen", true), t("Opstartgeluid", false)]),
-        ]),
-        ("Niet storen", Some((ic::MOON, "#5b4bb0", "Niet storen", "Meldingen worden stil gehouden")), vec![
-            (None, vec![t("Niet storen", false)]),
-            (Some("Automatisch aanzetten"), vec![v("Schema", "22:00 – 07:00"), t("Bij volledig scherm", true), t("Bij scherm delen", true)]),
-            (Some("Toegestaan"), vec![
-                v("Berichten", "Toegestaan").icon(ic::CHAT, "#2e8a5e"),
-                v("Agenda", "Toegestaan").icon(ic::CAL, "#c8423b"),
-                t("Herhaalde meldingen doorlaten", false).sub("Binnen 3 minuten van dezelfde app"),
-            ]),
-        ]),
-        ("Algemeen", Some((ic::GEAR, "#5b6461", "Algemeen", leak(format!("Den op {}", sys.host)))), vec![
-            (Some("Over"), vec![v("Naam", sys.host), v("Den-versie", env!("CARGO_PKG_VERSION")), v("Kernel", sys.kernel), v("Opslag", sys.storage)]),
-            (None, vec![
-                v("Software-update", "Up-to-date").icon(ic::UPDATE, "#5b6461"),
-                v("Datum en tijd", "Automatisch").icon(ic::CLOCK, "#5b6461"),
-                v("Taal en regio", "Nederlands").icon(ic::LANG, "#5b6461"),
-            ]),
-            (Some("Opstarten"), vec![t("Den Welcome tonen bij opstarten", true), v("Opstartonderdelen", "3 apps")]),
-        ]),
-        ("Bureaublad en dock", None, vec![
-            (Some("Dock"), vec![
-                s("Grootte", 46.0),
-                t("Vergroten bij aanwijzen", true),
-                g("Positie", &["Links", "Onder", "Rechts"], 1),
-                t("Dock automatisch verbergen", false),
-                t("Bolletje onder geopende apps", true),
-                t("Recente apps tonen", false),
-            ]),
-            (Some("Bovenbalk"), vec![t("Bovenbalk automatisch verbergen", false), t("Werkruimtes tonen", true), p("Klok", "Dag, datum en tijd")]),
-            (Some("Werkruimtes"), vec![v("Aantal werkruimtes", "4"), v("Actieve hoeken", "Rechtsboven: Overzicht").icon(ic::CORNER, "#5b6461")]),
-        ]),
-        ("Beeldschermen", None, vec![
-            (None, vec![r(Kind::Displays, "")]),
-            (Some("Ingebouwd scherm"), vec![
-                p("Resolutie", "2560 × 1600"),
-                p("Vernieuwingsfrequentie", "120 Hz"),
-                g("Schaal", &["100%", "125%", "150%", "200%"], 1),
-                s("Helderheid", 68.0),
-            ]),
-            (None, vec![t("Nachtlicht", true).sub("Van zonsondergang tot zonsopkomst"), t("Variabele vernieuwingsfrequentie", true)]),
-        ]),
-        ("Achtergrond", None, vec![
-            (None, vec![r(Kind::Wallpapers, "")]),
-            (None, vec![
-                t("Accentkleur uit achtergrond halen", false),
-                p("Wisselen", "Nooit"),
-                t("Achtergrond ook op vergrendelscherm", true),
-                t("Vervagen in overzicht", true),
-            ]),
-        ]),
-        ("Vergrendelscherm", Some((ic::LOCK, "#1d2321", "Vergrendelscherm", "Wat je ziet voordat je ontgrendelt")), vec![
-            (None, vec![p("Scherm uit bij inactiviteit", "Na 10 minuten"), p("Vergrendelen na scherm uit", "Direct")]),
-            (Some("Tonen"), vec![t("Grote klok", true), t("Mediabediening", true), t("Meldingen", true), t("Gebruikersnaam en foto", true)]),
-            (None, vec![v("Vingerafdruk", "1 vinger").icon(ic::FINGER, "#c8423b"), t("Ontgrendelen met vingerafdruk", true)]),
-        ]),
-        ("Privacy en beveiliging", Some((ic::SHIELD, "#2f78b5", "Privacy en beveiliging", "Bepaal welke apps waar bij mogen")), vec![
-            (Some("Toegang"), vec![
-                v("Locatievoorzieningen", "Uit").icon(ic::PIN, "#2f78b5"),
-                v("Camera", "1 app").icon(ic::CAM, "#5b6461"),
-                v("Microfoon", "2 apps").icon(ic::MIC, "#c25a26"),
-                v("Schermopname", "1 app").icon(ic::REC, "#7a5bb5"),
-            ]),
-            (Some("Beveiliging"), vec![
-                v("Vingerafdruk", "1 vinger").icon(ic::FINGER, "#c8423b"),
-                st("Schijfversleuteling", "Aan", true).sub("LUKS").icon(ic::DISK, "#5b6461"),
-                t("sudo bevestigen met vingerafdruk", true),
-            ]),
-        ]),
-        ("Gebruikers", None, vec![
-            (None, vec![r(Kind::User, sys.user).sub("Beheerder · jij"), v("Gastgebruiker", "Uit").icon(ic::USER, "#5b6461")]),
-            (None, vec![b("Gebruiker toevoegen…")]),
-            (Some("Inloggen"), vec![p("Automatisch inloggen", "Uit"), t("Lijst met gebruikers tonen", true), t("Wachtwoordhint tonen", false)]),
-        ]),
-        ("Toetsenbord", None, vec![
-            (Some("Sneltoetsen"), vec![g("Stijl", &["macOS", "Windows/Linux"], 0), v("Sneltoetsen aanpassen", ""), t("Caps Lock werkt als Escape", false)]),
-            (Some("Typen"), vec![
-                s("Herhaalsnelheid", 70.0),
-                s("Vertraging voor herhalen", 35.0),
-                v("Invoerbronnen", "VS internationaal").icon(ic::LANG, "#5b6461"),
-                t("Automatisch hoofdletters", true),
-            ]),
-            (None, vec![t("Toetsenbordverlichting dimmen bij weinig licht", true)]),
-        ]),
-        ("Muis en touchpad", None, vec![
-            (Some("Aanwijzen en klikken"), vec![s("Snelheid", 55.0), t("Natuurlijk scrollen", true), t("Tik om te klikken", true), p("Rechtermuisknop", "Klik met twee vingers")]),
-            (Some("Gebaren"), vec![
-                v("Drie vingers omhoog", "Overzicht").icon(ic::GESTURE, "#5b6461"),
-                v("Drie vingers opzij", "Wissel werkruimte").icon(ic::GESTURE, "#5b6461"),
-                v("Knijpen met vier vingers", "Launcher").icon(ic::GESTURE, "#5b6461"),
-            ]),
-        ]),
-    ]
 }
 
 fn main() -> glib::ExitCode {
@@ -440,15 +249,6 @@ fn switch(name: &str, on: bool) -> gtk::Switch {
     sw
 }
 
-fn slider(name: &str, value: f64, width: i32) -> gtk::Scale {
-    let sc = gtk::Scale::with_range(Orientation::Horizontal, 0.0, 100.0, 1.0);
-    sc.set_value(value);
-    sc.set_size_request(width, -1);
-    sc.add_css_class("thin");
-    sc.update_property(&[gtk::accessible::Property::Label(name)]);
-    sc
-}
-
 /// A settings row: label on the left, control on the right.
 fn row(text: &str, control: &impl IsA<gtk::Widget>, class: &str) -> gtk::Box {
     let r = hbox(0, class);
@@ -515,7 +315,7 @@ impl Nav {
 
 fn settings_window(app: &gtk::Application) -> gtk::ApplicationWindow {
     let look = Look::new();
-    let sys = Sys::read();
+    let user = user_name();
     let win = gtk::ApplicationWindow::builder()
         .application(app)
         .title("Instellingen")
@@ -527,7 +327,7 @@ fn settings_window(app: &gtk::Application) -> gtk::ApplicationWindow {
     win.set_titlebar(Some(&gtk::Box::new(Orientation::Horizontal, 0)));
 
     let root = hbox(0, "");
-    let (sidebar, items, search) = sidebar(&win, sys.user);
+    let (sidebar, items, search) = sidebar(&win, &user);
     root.append(&sidebar);
 
     let main = vbox(0, "");
@@ -544,15 +344,14 @@ fn settings_window(app: &gtk::Application) -> gtk::ApplicationWindow {
     let stack = gtk::Stack::new();
     stack.set_vexpand(true);
     let link = Link::connect();
-    stack.add_named(&appearance(&look, link.clone()), Some("Weergave"));
-    for (name, hero, sections) in pages(&sys) {
-        // Inside Den the screens page is live; elsewhere it shows the design's sample.
-        let page = match (name, &link) {
-            ("Beeldschermen", Some(link)) => displays_page(link.clone()),
-            ("Wifi", _) => net::wifi_page(),
-            ("Bluetooth", _) => net::bluetooth_page(),
-            ("Netwerk", _) => net::network_page(),
-            _ => generic(hero, sections),
+    pages::init(link.clone());
+    for name in NAV.iter().flat_map(|g| g.iter().map(|e| e.0)) {
+        let page = match name {
+            "Weergave" => appearance(&look, link.clone()),
+            "Wifi" => net::wifi_page(),
+            "Bluetooth" => net::bluetooth_page(),
+            "Netwerk" => net::network_page(),
+            _ => pages::page(name),
         };
         stack.add_named(&page, Some(name));
     }
@@ -645,8 +444,15 @@ fn sidebar(win: &gtk::ApplicationWindow, user: &str) -> (gtk::Box, Vec<(&'static
 fn appearance(look: &Rc<Look>, link: Option<Rc<Link>>) -> gtk::ScrolledWindow {
     let page = vbox(16, "content");
 
-    // Theme
-    // shortcut: theme, effects and corner rounding are shown, not yet applied or saved; that needs a settings store the shell and compositor read.
+    // Theme, accent, font, effects and corners are Den's settings (settings.conf).
+    let theme = pages::pref(|s| s.str("appearance.theme", "dark").to_owned());
+    let accent = pages::pref(|s| s.str("appearance.accent", ACCENTS[0].1).to_owned());
+    look.accent.set(ACCENTS.iter().position(|a| a.1 == accent).unwrap_or(0));
+    let font = pages::pref(|s| s.str("appearance.font", FONTS[0]).to_owned());
+    look.font.set(FONTS.iter().position(|f| *f == font).unwrap_or(0));
+    look.paint();
+    const THEME_KEYS: [&str; 3] = ["light", "dark", "auto"];
+
     let card = vbox(14, "card");
     card.add_css_class("card-pad");
     card.append(&label("Thema", "section-title"));
@@ -671,12 +477,12 @@ fn appearance(look: &Rc<Look>, link: Option<Rc<Link>>) -> gtk::ScrolledWindow {
         l.set_xalign(0.5);
         inner.append(&l);
         let b = button(&inner, name, "theme");
-        if i == 1 {
+        if THEME_KEYS[i] == theme {
             b.add_css_class("selected");
         }
         buttons.push(b);
     }
-    select_on_click(&buttons, |_| {});
+    select_on_click(&buttons, |i| pages::save("appearance.theme", THEME_KEYS[i]));
     for b in &buttons {
         themes.append(b);
     }
@@ -702,6 +508,7 @@ fn appearance(look: &Rc<Look>, link: Option<Rc<Link>>) -> gtk::ScrolledWindow {
     select_on_click(&buttons, move |i| {
         l.accent.set(i);
         l.paint();
+        pages::save("appearance.accent", ACCENTS[i].1);
     });
     let card = vbox(0, "card");
     card.append(&row("Accentkleur", &swatches, "row-tall"));
@@ -709,8 +516,11 @@ fn appearance(look: &Rc<Look>, link: Option<Rc<Link>>) -> gtk::ScrolledWindow {
 
     // Effects
     let card = vbox(0, "card");
-    for (i, (name, on)) in EFFECTS.iter().enumerate() {
-        let sw = switch(name, *on);
+    for (i, (name, key)) in EFFECTS.iter().enumerate() {
+        let sw = switch(name, !key.is_empty() && pages::pref(|s| s.bool(key, true)));
+        if !key.is_empty() {
+            sw.connect_active_notify(move |s| pages::save(key, s.is_active()));
+        }
         // Inside Den, Verminder beweging is live: Den and its shell fade instead of moving.
         if let (Some(link), "Verminder beweging") = (&link, *name) {
             sw.set_active(link.reduce_motion);
@@ -730,27 +540,19 @@ fn appearance(look: &Rc<Look>, link: Option<Rc<Link>>) -> gtk::ScrolledWindow {
     font.connect_selected_notify(move |d| {
         l.font.set(d.selected() as usize);
         l.paint();
+        pages::save("appearance.font", FONTS[d.selected() as usize]);
     });
     card.append(&row("Systeemlettertype", &font, "row"));
     let range = hbox(12, "");
     range.append(&label("Recht", "muted-small"));
-    range.append(&slider("Afronding vensterhoeken", 58.0, 180));
+    let radius = pages::pref(|s| s.num("windows.radius", 12.0, 0.0, 24.0));
+    let corners = pages::range("Afronding vensterhoeken", 0.0, 24.0, 1.0, radius, |v| pages::save("windows.radius", v.round()));
+    corners.set_size_request(180, -1);
+    range.append(&corners);
     range.append(&label("Rond", "muted-small"));
     card.append(&row("Afronding vensterhoeken", &range, "row-divided"));
     page.append(&card);
 
-    scrolled(&page)
-}
-
-/// Every page but Weergave: an optional hero card, then titled cards of rows.
-fn generic(hero: Option<Hero>, sections: Vec<Section>) -> gtk::ScrolledWindow {
-    let page = vbox(16, "content");
-    if let Some((d, fill, title, sub)) = hero {
-        page.append(&hero_card(d, fill, title, sub));
-    }
-    for (title, rows) in sections {
-        page.append(&section(title, rows.into_iter().map(setting_row).collect()));
-    }
     scrolled(&page)
 }
 
@@ -781,45 +583,6 @@ fn section(title: Option<&str>, rows: Vec<gtk::Widget>) -> gtk::Box {
     }
     sec.append(&card);
     sec
-}
-
-fn setting_row(r: R) -> gtk::Widget {
-    match r.kind {
-        Kind::User => return user_row(r.label, r.sub.unwrap_or_default()).upcast(),
-        Kind::Wallpapers => return wallpapers().upcast(),
-        Kind::Displays => return displays().upcast(),
-        _ => {}
-    }
-    let control: Option<gtk::Widget> = match r.kind {
-        Kind::Toggle(on) => Some(switch(r.label, on).upcast()),
-        Kind::Value(value) => Some(chevron(value).upcast()),
-        Kind::Status(value, ok) => Some(status_mark(value, ok).upcast()),
-        Kind::Popup(value) => {
-            let d = gtk::DropDown::from_strings(&[value]);
-            d.update_property(&[gtk::accessible::Property::Label(r.label)]);
-            Some(d.upcast())
-        }
-        Kind::Slider(pct) => Some(slider(r.label, pct, 220).upcast()),
-        Kind::Seg(opts, sel) => {
-            let seg = hbox(0, "seg");
-            let mut first: Option<gtk::ToggleButton> = None;
-            for (i, o) in opts.iter().enumerate() {
-                let tb = gtk::ToggleButton::builder().label(*o).active(i == sel).build();
-                tb.set_group(first.as_ref());
-                first.get_or_insert(tb.clone());
-                seg.append(&tb);
-            }
-            seg.update_property(&[gtk::accessible::Property::Label(r.label)]);
-            Some(seg.upcast())
-        }
-        Kind::Button | Kind::User | Kind::Wallpapers | Kind::Displays => None,
-    };
-    let line = line(r.label, r.sub, r.icon, matches!(r.kind, Kind::Button), control);
-    if matches!(r.kind, Kind::Button) {
-        // shortcut: action rows ("Ander netwerk…", "Gebruiker toevoegen…") don't open anything yet.
-        return button(&line, r.label, "action-row").upcast();
-    }
-    line.upcast()
 }
 
 /// One row's line: optional icon tile, label (accent-coloured for action rows) with optional subtitle, control on the right.
@@ -893,54 +656,6 @@ fn user_row(name: &str, sub: &str) -> gtk::Box {
     r
 }
 
-fn wallpapers() -> gtk::Grid {
-    let grid = gtk::Grid::builder().column_spacing(12).column_homogeneous(true).build();
-    grid.add_css_class("walls");
-    let buttons: Vec<gtk::Button> = WALLS
-        .iter()
-        .enumerate()
-        .map(|(i, (name, ..))| {
-            let b = button(&gtk::Box::new(Orientation::Horizontal, 0), name, "wall");
-            b.add_css_class(&format!("wall-{i}"));
-            if i == 0 {
-                b.add_css_class("selected");
-            }
-            grid.attach(&b, i as i32, 0, 1, 1);
-            b
-        })
-        .collect();
-    select_on_click(&buttons, |_| {});
-    grid
-}
-
-fn displays() -> gtk::Box {
-    let monitor = |w, h, class: &str, name: &str, label_class: &str| {
-        let m = vbox(8, "");
-        m.set_valign(Align::Center);
-        let screen = block(w, h, "monitor");
-        screen.add_css_class(class);
-        if class == "main" {
-            let bar = block(-1, 5, "monitor-bar");
-            bar.set_hexpand(true);
-            bar.set_valign(Align::Start);
-            screen.append(&bar);
-        }
-        m.append(&screen);
-        let l = label(name, label_class);
-        l.set_xalign(0.5);
-        m.append(&l);
-        m
-    };
-    let row = hbox(18, "displays");
-    let inner = hbox(18, "");
-    inner.set_halign(Align::Center);
-    inner.set_hexpand(true);
-    inner.append(&monitor(180, 112, "main", "Ingebouwd scherm", "monitor-name"));
-    inner.append(&monitor(150, 86, "external", "[Extern scherm]", "muted-12"));
-    row.append(&inner);
-    row
-}
-
 // ---------- screens (live, through Den's IPC socket) ----------
 
 /// The link to den-compositor: its screens as they were when the window opened, and a way to send commands.
@@ -980,51 +695,6 @@ fn screen_title(s: &ScreenInfo) -> &'static str {
     if s.builtin { "Ingebouwd scherm" } else { leak(format!("Extern scherm ({})", s.name)) }
 }
 
-/// The design's Beeldschermen page with this machine's screens; Schaal changes the screen right away.
-fn displays_page(link: Rc<Link>) -> gtk::ScrolledWindow {
-    let mut sections: Vec<Section> = vec![(None, vec![r(Kind::Displays, "")])];
-    for s in &link.screens {
-        let mut rows = vec![
-            p("Resolutie", leak(format!("{} × {}", s.width, s.height))),
-            p("Vernieuwingsfrequentie", leak(format!("{} Hz", (s.refresh as f64 / 1000.0).round()))),
-            g("Schaal", scale_labels(), nearest_scale(s.scale)),
-        ];
-        if s.builtin {
-            rows.push(slider_row());
-        }
-        sections.push((Some(screen_title(s)), rows));
-    }
-    sections.push((None, vec![t("Nachtlicht", true).sub("Van zonsondergang tot zonsopkomst"), t("Variabele vernieuwingsfrequentie", true)]));
-    let page = generic(None, sections);
-
-    // Hook up what generic() built: the monitor picture and each screen's Schaal buttons, in page order.
-    let content = page.child().and_then(|v| v.downcast::<gtk::Viewport>().ok()).and_then(|v| v.child()).expect("page content");
-    let mut cards = children(&content).into_iter();
-    if let Some(first) = cards.next() {
-        let card = children(&first).into_iter().last().and_then(|c| c.downcast::<gtk::Box>().ok()).expect("card");
-        card.first_child().expect("displays row").unparent();
-        card.append(&live_displays(&link.screens));
-    }
-    for (screen, sec) in link.screens.iter().zip(cards) {
-        let card = children(&sec).into_iter().last().expect("card");
-        let seg = children(&card).into_iter().find_map(|row| row.last_child().filter(|c| c.has_css_class("seg"))).expect("Schaal row");
-        for (button, scale) in children(&seg).into_iter().zip(den_ipc::SCALES) {
-            let button = button.downcast::<gtk::ToggleButton>().expect("toggle");
-            let (link, name) = (link.clone(), screen.name.clone());
-            button.connect_toggled(move |b| {
-                if b.is_active() {
-                    link.send(&DenCommand::SetScale { screen: name.clone(), scale: *scale });
-                }
-            });
-        }
-    }
-    page
-}
-
-fn children(w: &impl IsA<gtk::Widget>) -> Vec<gtk::Widget> {
-    std::iter::successors(w.first_child(), |c| c.next_sibling()).collect()
-}
-
 fn scale_labels() -> &'static [&'static str] {
     let labels: Vec<&'static str> = den_ipc::SCALES.iter().map(|s| leak(format!("{}%", (s * 100.0).round()))).collect();
     labels.leak()
@@ -1033,11 +703,6 @@ fn scale_labels() -> &'static [&'static str] {
 fn nearest_scale(scale: f64) -> usize {
     let diff = |i: usize| (den_ipc::SCALES[i] - scale).abs();
     (0..den_ipc::SCALES.len()).min_by(|a, b| diff(*a).total_cmp(&diff(*b))).unwrap_or(0)
-}
-
-fn slider_row() -> R {
-    // shortcut: brightness is the design's sample; hook it to the backlight (brightnessctl) when the screen page gets that far.
-    s("Helderheid", 68.0)
 }
 
 /// The monitors drawn to scale against each other by logical size, the primary (first) one highlighted.
