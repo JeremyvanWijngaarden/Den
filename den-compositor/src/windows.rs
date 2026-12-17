@@ -75,7 +75,7 @@ impl Den {
         self.focus(top.as_ref());
     }
 
-    fn hide(&mut self, window: &Window, workspace: usize, minimized: bool) {
+    pub fn hide(&mut self, window: &Window, workspace: usize, minimized: bool) {
         let loc = self.space.element_location(window).unwrap_or_default();
         self.space.unmap_elem(window);
         self.hidden.push(Hidden { window: window.clone(), workspace, loc, minimized });
@@ -105,8 +105,16 @@ impl Den {
         if n == self.workspace || n >= WORKSPACES {
             return;
         }
-        for w in self.space.elements().cloned().collect::<Vec<_>>() {
-            self.hide(&w, self.workspace, false);
+        let outgoing: Vec<(Window, Point<i32, Logical>)> =
+            self.space.elements().filter_map(|w| Some((w.clone(), self.space.element_location(w)?))).collect();
+        for (w, _) in &outgoing {
+            self.hide(w, self.workspace, false);
+        }
+        self.anims.clear(); // a half-minimised window just stays on its workspace
+        let dir = if n > self.workspace { 1.0 } else { -1.0 };
+        let width = self.space.output_geometry(&self.output()).map_or(0.0, |g| g.size.w as f64);
+        if !self.reduce_motion {
+            self.slide = Some(crate::anim::Slide { timer: crate::anim::Timer::new(280.0), dir, width, outgoing });
         }
         self.workspace = n;
         let (show, keep): (Vec<_>, Vec<_>) =
@@ -125,18 +133,58 @@ impl Den {
         }
     }
 
+    /// Shrinks the window into the dock; `tick_anims` hides it when that is done.
     pub fn minimize(&mut self, window: &Window) {
-        self.hide(window, self.workspace, true);
-        self.focus_top();
+        self.animate(window, crate::anim::Kind::Minimize { workspace: self.workspace });
+        let next = self.space.elements().rev().find(|w| self.anim_for(w).is_none_or(|a| matches!(a.kind, crate::anim::Kind::Open))).cloned();
+        self.focus(next.as_ref());
+    }
+
+    /// The window menu commands act on: the focused one, else the top one.
+    pub fn target_window(&self) -> Option<Window> {
+        let focus = self.seat.get_keyboard().and_then(|k| k.current_focus());
+        focus.and_then(|s| self.window_for(&s)).or_else(|| self.space.elements().last().cloned())
+    }
+
+    /// Ctrl+`key` into the focused window, as if typed (Wijzig: undo, cut, copy, paste, select all).
+    // shortcut: physical US key positions, so on AZERTY Ctrl+A lands on Q; map through the keymap when that matters.
+    pub fn press_ctrl(&mut self, key: char) {
+        let code = match key {
+            'z' => 44,
+            'x' => 45,
+            'c' => 46,
+            'v' => 47,
+            'a' => 30,
+            _ => return, // IPC input
+        };
+        let Some(window) = self.target_window() else { return };
+        self.focus(Some(&window));
+        const CTRL: u32 = 29;
+        let keyboard = self.seat.get_keyboard().expect("keyboard");
+        let time = self.start_time.elapsed().as_millis() as u32;
+        // evdev codes; xkb counts from 8.
+        use smithay::backend::input::KeyState;
+        for (code, state) in [(CTRL, KeyState::Pressed), (code, KeyState::Pressed), (code, KeyState::Released), (CTRL, KeyState::Released)] {
+            let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+            keyboard.input::<(), _>(self, (code + 8).into(), state, serial, time, |_, _, _| smithay::input::keyboard::FilterResult::Forward);
+        }
+    }
+
+    /// Fades the window out; `tick_anims` asks the app to close when that is done.
+    // shortcut: only closes Den starts (Super+Q, the ✕) animate; an app quitting itself vanishes at once. Snapshot the window's last frame to animate those too.
+    pub fn close_window(&mut self, window: &Window) {
+        self.animate(window, crate::anim::Kind::Close);
     }
 
     /// Brings a window forward by id: un-minimises it and switches to its workspace if needed.
     pub fn activate(&mut self, id: u32) {
+        self.anims.retain(|a| window_id(&a.window) != id); // e.g. stop a minimise half-way
         if let Some(i) = self.hidden.iter().position(|h| window_id(&h.window) == id) {
             self.hidden[i].minimized = false;
             if self.hidden[i].workspace == self.workspace {
                 let h = self.hidden.remove(i);
-                self.space.map_element(h.window, h.loc, false);
+                self.space.map_element(h.window.clone(), h.loc, false);
+                self.animate(&h.window, crate::anim::Kind::Open);
             } else {
                 self.switch_workspace(self.hidden[i].workspace);
             }
@@ -247,6 +295,7 @@ impl Den {
         let x = (zone.loc.x + (room.w - fit.w) / 2 + step).min(zone.loc.x + room.w - fit.w);
         let y = (zone.loc.y + bar + (room.h - fit.h) / 2 + step).min(zone.loc.y + bar + room.h - fit.h);
         self.space.map_element(window.clone(), (x, y), false);
+        self.animate(window, crate::anim::Kind::Open);
     }
 }
 

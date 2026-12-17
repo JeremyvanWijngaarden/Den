@@ -104,6 +104,7 @@ impl Den {
                     }
                     match key.modified_sym().raw() {
                         keysyms::KEY_Return => FilterResult::Intercept(Some(Action::Spawn("kitty"))),
+                        keysyms::KEY_space => FilterResult::Intercept(Some(Action::Spawn("den-shell --launcher"))),
                         keysyms::KEY_q => FilterResult::Intercept(Some(Action::CloseFocused)),
                         // Super+Shift+L too: nested in KDE, the host takes Super+L for its own lock.
                         keysyms::KEY_l | keysyms::KEY_L => FilterResult::Intercept(Some(Action::Lock)),
@@ -134,7 +135,7 @@ impl Den {
                     }
                     Some(Action::CloseFocused) => {
                         if let Some(w) = keyboard.current_focus().and_then(|s| self.window_for(&s)) {
-                            w.toplevel().expect("wayland window").send_close();
+                            self.close_window(&w);
                         }
                     }
                     Some(Action::Quit) => self.loop_signal.stop(),
@@ -181,8 +182,11 @@ impl Den {
                 if state == ButtonState::Released {
                     self.moving = None;
                     self.end_resize();
-                } else if !pointer.is_grabbed() {
-                    self.press(pointer.current_location());
+                } else {
+                    self.dismiss_popups(pointer.current_location());
+                    if !pointer.is_grabbed() {
+                        self.press(pointer.current_location());
+                    }
                 }
                 pointer.button(self, &ButtonEvent { button: event.button_code(), state, serial: SERIAL_COUNTER.next_serial(), time: event.time_msec() });
                 pointer.frame(self);
@@ -284,6 +288,18 @@ impl Den {
     }
 
     /// Mouse press: resize borders, title bar buttons, start a drag, or focus what was clicked.
+    /// A press outside every grabbing menu closes them all, as clicking away from a menu does.
+    fn dismiss_popups(&mut self, pos: Point<f64, Logical>) {
+        self.grabbed.retain(|p| p.alive());
+        let under = self.surface_under(pos).map(|(s, _)| s);
+        if under.is_some_and(|s| self.grabbed.iter().any(|p| *p.wl_surface() == s)) {
+            return;
+        }
+        for popup in self.grabbed.drain(..) {
+            popup.send_popup_done();
+        }
+    }
+
     fn press(&mut self, pos: Point<f64, Logical>) {
         if let Some((window, loc, hit)) = self.frame_hit(pos) {
             self.focus(Some(&window));
@@ -292,7 +308,7 @@ impl Den {
                     self.cursor_override = Some(edge_cursor(edge));
                     self.start_resize(&window, edge, pos);
                 }
-                FrameHit::Bar(Hit::Close) => window.toplevel().expect("wayland window").send_close(),
+                FrameHit::Bar(Hit::Close) => self.close_window(&window),
                 FrameHit::Bar(Hit::Maximize) => self.toggle_maximize(&window),
                 FrameHit::Bar(Hit::Minimize) => self.minimize(&window),
                 FrameHit::Bar(Hit::Bar) => self.moving = Some((window.clone(), pos - loc.to_f64())),

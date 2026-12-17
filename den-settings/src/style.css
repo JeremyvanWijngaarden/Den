@@ -126,6 +126,9 @@ window.settings scale.thin slider {
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
 }
 
+/* GTK 4.24's default scrollbar knob has a negative margin and warns "GtkGizmo (slider) reported min width -2" */
+window.settings scrollbar slider { margin: 0; }
+
 /* ---- generic pages ---- */
 .hero { min-height: 72px; padding: 0 16px; }
 .hero-title { font-size: 15px; font-weight: 700; }

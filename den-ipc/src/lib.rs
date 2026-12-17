@@ -15,6 +15,9 @@ pub struct State {
     pub windows: Vec<WindowInfo>,
     #[serde(default)]
     pub screens: Vec<ScreenInfo>,
+    /// Fades instead of movement, everywhere.
+    #[serde(default)]
+    pub reduce_motion: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -53,6 +56,18 @@ pub enum Command {
     Workspace(usize),
     /// Lock the session.
     Lock,
+    /// End the session: Den quits and every app closes.
+    Quit,
+    /// Open or close the overview.
+    Overview,
+    /// The focused window: minimise, maximise or restore, close, move to a workspace (0-based).
+    Minimize,
+    Maximize,
+    Close,
+    MoveTo(usize),
+    /// Press Ctrl+<key> in the focused window; one of `z x c v a` (the Wijzig menu).
+    Ctrl(char),
+    SetReduceMotion(bool),
     /// Render a screen at this scale (1.25 = 125%) and remember it.
     SetScale { screen: String, scale: f64 },
 }
@@ -101,6 +116,8 @@ mod tests {
         assert_eq!(serde_json::to_string(&Command::Focus(3)).unwrap(), r#"{"focus":3}"#);
         assert_eq!(serde_json::from_str::<Command>(r#"{"workspace":1}"#).unwrap(), Command::Workspace(1));
         assert!(serde_json::from_str::<Command>(r#"{"reboot":1}"#).is_err());
+        assert_eq!(serde_json::to_string(&Command::Ctrl('c')).unwrap(), r#"{"ctrl":"c"}"#);
+        assert_eq!(serde_json::from_str::<Command>(r#""minimize""#).unwrap(), Command::Minimize);
         let set = Command::SetScale { screen: "eDP-1".into(), scale: 1.25 };
         assert_eq!(serde_json::to_string(&set).unwrap(), r#"{"set_scale":{"screen":"eDP-1","scale":1.25}}"#);
     }

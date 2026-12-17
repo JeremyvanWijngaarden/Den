@@ -7,5 +7,7 @@ export XDG_CURRENT_DESKTOP=Den XDG_SESSION_DESKTOP=den XDG_SESSION_TYPE=wayland
 log="${XDG_STATE_HOME:-$HOME/.local/state}/den"
 mkdir -p "$log"
 # Portals and D-Bus-activated apps need to know where Den is.
-exec den-compositor -c 'dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP DEN_SOCKET; den-shell' \
+# The shell is restarted when it crashes, for as long as Den ($PPID of that shell) runs.
+exec /usr/local/bin/den-compositor -c 'dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP DEN_SOCKET
+    while kill -0 $PPID 2>/dev/null; do den-shell && break; echo "den-shell stopped, restarting" >&2; sleep 1; done' \
     >>"$log/den.log" 2>&1

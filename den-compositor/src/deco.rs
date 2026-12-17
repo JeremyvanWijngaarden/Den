@@ -51,7 +51,8 @@ struct Deco {
     inactive: [MemoryRenderBuffer; 3],
     restore: Option<Point<i32, Logical>>,
     /// Rendered title, keyed by its text, focus state and room.
-    title: Option<((String, bool, i32), MemoryRenderBuffer, (i32, i32))>,
+    /// (title, active, room, scale bits), the text rasterised at the screen's scale, its logical size.
+    title: Option<((String, bool, i32, u64), MemoryRenderBuffer, (i32, i32))>,
 }
 
 impl Deco {
@@ -85,6 +86,12 @@ pub fn is_ssd(window: &Window) -> bool {
 }
 
 /// Title bar rectangle above a window whose content origin is `loc`.
+/// The title bar's colour, straight RGBA 0..=1 (for drawing it while the window animates).
+pub fn bar_color(active: bool) -> [f32; 4] {
+    let [r, g, b, a] = if active { BAR_ACTIVE } else { BAR_INACTIVE };
+    [r / 255.0, g / 255.0, b / 255.0, a]
+}
+
 pub fn bar_rect(window: &Window, loc: Point<i32, Logical>) -> Rectangle<i32, Logical> {
     Rectangle::new((loc.x, loc.y - TITLE_H).into(), (window.geometry().size.w, TITLE_H).into())
 }
@@ -153,12 +160,14 @@ pub fn elements(
     let bar = bar_rect(window, loc);
     with_deco(window, |d| {
         let room = bar.size.w - 2 * TITLE_INSET;
-        let key = (title.to_owned(), active, room);
+        let key = (title.to_owned(), active, room, scale.x.to_bits());
         if d.title.as_ref().map(|t| &t.0) != Some(&key) {
             let color = if active { TITLE_ACTIVE } else { TITLE_INACTIVE };
-            d.title = crate::text::render(title, 12.0, color, room).map(|(px, w, h)| {
+            // Rasterised at the screen's own pixel size, so text stays sharp at 125% and up.
+            let s = scale.x as f32;
+            d.title = crate::text::render(title, 12.0 * s, color, (room as f32 * s) as i32).map(|(px, w, h)| {
                 let buf = MemoryRenderBuffer::from_slice(&px, Fourcc::Argb8888, (w, h), 1, Transform::Normal, None);
-                (key, buf, (w, h))
+                (key, buf, ((w as f32 / s).ceil() as i32, (h as f32 / s).ceil() as i32))
             });
         }
         let [r, g, b, a] = if active { BAR_ACTIVE } else { BAR_INACTIVE };
@@ -178,7 +187,8 @@ pub fn elements(
         if let Some((_, buf, (w, h))) = &d.title {
             let at = bar.loc + Point::<i32, Logical>::from(((bar.size.w - w) / 2, (TITLE_H - h) / 2));
             let pos = at.to_physical_precise_round::<f64, i32>(scale).to_f64();
-            if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(renderer, pos, buf, None, None, None, Kind::Unspecified) {
+            let size = Some((*w, *h).into());
+            if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(renderer, pos, buf, None, None, size, Kind::Unspecified) {
                 out.push(DenElement::Memory(e));
             }
         }

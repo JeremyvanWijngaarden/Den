@@ -6,7 +6,7 @@ use std::{
     path::PathBuf,
 };
 
-use den_ipc::{Command, State, WindowInfo};
+use den_ipc::{ScreenInfo, Command, State, WindowInfo};
 use smithay::{
     desktop::Window,
     reexports::calloop::{generic::Generic, EventLoop, Interest, LoopHandle, Mode, PostAction},
@@ -111,5 +111,21 @@ fn snapshot(state: &Den) -> State {
         .chain(state.hidden.iter().filter_map(|h| info(&h.window, h.workspace, h.minimized)))
         .collect();
     windows.sort_by_key(|w| w.id);
-    State { workspaces: WORKSPACES, active: state.workspace, windows }
+    let screens = state
+        .space
+        .outputs()
+        .map(|o| {
+            let mode = o.current_mode().unwrap_or(smithay::output::Mode { size: (0, 0).into(), refresh: 0 });
+            let name = o.name();
+            ScreenInfo {
+                builtin: ["eDP", "LVDS", "DSI"].iter().any(|p| name.starts_with(p)),
+                name,
+                width: mode.size.w,
+                height: mode.size.h,
+                refresh: mode.refresh,
+                scale: o.current_scale().fractional_scale(),
+            }
+        })
+        .collect();
+    State { workspaces: WORKSPACES, active: state.workspace, windows, screens, reduce_motion: state.reduce_motion }
 }

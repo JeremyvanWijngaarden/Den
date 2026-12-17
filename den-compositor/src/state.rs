@@ -86,6 +86,11 @@ pub struct Den {
     pub lock: Option<crate::lock::Lock>,
     /// The seat session when Den runs on a TTY (DRM backend); None when nested.
     pub session: Option<smithay::backend::session::libseat::LibSeatSession>,
+    pub anims: Vec<crate::anim::WindowAnim>,
+    pub slide: Option<crate::anim::Slide>,
+    pub reduce_motion: bool,
+    /// Open menus that close when the pointer clicks outside them.
+    pub grabbed: Vec<PopupSurface>,
     /// Layout name shown on the lock screen.
     pub layout_name: String,
 
@@ -158,6 +163,10 @@ impl Den {
             overview: None,
             lock: None,
             session: None,
+            anims: Vec::new(),
+            slide: None,
+            reduce_motion: crate::anim::saved_reduce_motion(),
+            grabbed: Vec::new(),
             layout_name: layout.name(),
             // Only the lock screen Den starts itself may lock or unlock.
             session_lock_state: SessionLockManagerState::new::<Self, _>(&dh, |client| {
@@ -238,6 +247,20 @@ impl Den {
             _ if self.is_locked() => {}
             den_ipc::Command::Focus(id) => self.activate(id),
             den_ipc::Command::Workspace(n) => self.switch_workspace(n),
+            den_ipc::Command::Quit => self.loop_signal.stop(),
+            den_ipc::Command::Overview => self.toggle_overview(),
+            den_ipc::Command::SetReduceMotion(on) => self.set_reduce_motion(on),
+            den_ipc::Command::Ctrl(key) => self.press_ctrl(key),
+            cmd @ (den_ipc::Command::Minimize | den_ipc::Command::Maximize | den_ipc::Command::Close | den_ipc::Command::MoveTo(_)) => {
+                let Some(w) = self.target_window() else { return };
+                match cmd {
+                    den_ipc::Command::Minimize => self.minimize(&w),
+                    den_ipc::Command::Maximize => self.toggle_maximize(&w),
+                    den_ipc::Command::Close => self.close_window(&w),
+                    den_ipc::Command::MoveTo(n) => self.move_to_workspace(&w, n),
+                    _ => unreachable!("matched above"),
+                }
+            }
             den_ipc::Command::SetScale { screen, scale } => self.set_scale(&screen, scale),
         }
     }
@@ -487,7 +510,12 @@ impl XdgShellHandler for Den {
         }
     }
 
-    fn grab(&mut self, _surface: PopupSurface, _seat: wl_seat::WlSeat, _serial: Serial) {}
+    /// Menus (GTK popovers) ask for a grab; Den closes them on a click elsewhere (see `dismiss_popups`).
+    // shortcut: no keyboard grab, so arrow keys reach a menu only while its app has focus; use smithay's PopupKeyboardGrab if that matters.
+    fn grab(&mut self, surface: PopupSurface, _seat: wl_seat::WlSeat, _serial: Serial) {
+        self.grabbed.retain(|p| p.alive());
+        self.grabbed.push(surface);
+    }
 }
 
 /// Den draws its own title bars, so we ask every client that supports it for server-side decorations.

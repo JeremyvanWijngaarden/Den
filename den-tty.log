@@ -1,0 +1,12 @@
+
+(den-settings:73482): Gtk-WARNING **: 14:55:15.124: GtkGizmo 0x5583be6e2d80 (slider) reported min width -2, but sizes must be >= 0
+
+(den-settings:73482): Gtk-WARNING **: 14:55:15.124: GtkGizmo 0x5583be6e4530 (slider) reported min height -2, but sizes must be >= 0
+
+(den-settings:73482): Gtk-WARNING **: 14:55:15.124: GtkGizmo 0x5583bec1fdc0 (slider) reported min width -2, but sizes must be >= 0
+
+(den-settings:73482): Gtk-WARNING **: 14:55:15.124: GtkGizmo 0x5583bec1cb30 (slider) reported min height -2, but sizes must be >= 0
+
+(den-settings:73482): Gtk-WARNING **: 14:55:21.042: GtkGizmo 0x5583bf0009f0 (slider) reported min width -2, but sizes must be >= 0
+
+(den-settings:73482): Gtk-WARNING **: 14:55:21.042: GtkGizmo 0x5583beffd760 (slider) reported min height -2, but sizes must be >= 0

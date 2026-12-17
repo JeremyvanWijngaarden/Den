@@ -133,3 +133,83 @@ window.lock .lock-power { margin-bottom: 48px; }
 window.lock .lock-circle { min-width: 48px; min-height: 48px; border-radius: 24px;
   background-color: rgba(255, 255, 255, 0.14); border: 1px solid rgba(255, 255, 255, 0.16); }
 window.lock .lock-power-label { font-size: 12px; font-weight: 500; }
+
+/* ---- motion (the design's Motion artboard) ---- */
+@keyframes den-panel { from { opacity: 0; transform: scale(0.96); } to { opacity: 1; transform: none; } }
+@keyframes den-fade { from { opacity: 0; } to { opacity: 1; } }
+window.den .panel-in { animation: den-panel 160ms ease-out; }
+window.den .fade-in { animation: den-fade 140ms ease-out; }
+/* App starten: 20 px then 10 px, once a second until the first window shows. */
+@keyframes den-bounce {
+  0% { transform: translateY(0); }
+  22% { transform: translateY(-20px); }
+  44% { transform: translateY(0); }
+  62% { transform: translateY(-10px); }
+  80% { transform: translateY(0); }
+  100% { transform: translateY(0); }
+}
+window.den .tile.launching { animation: den-bounce 1000ms cubic-bezier(0.2, 0.8, 0.2, 1) infinite; }
+
+/* ---- bar menus ---- */
+window.den .bar menubutton.menu-item > button { min-height: 24px; padding: 0 8px; border-radius: 6px; background: none; box-shadow: none; color: #e3e7e5; font-weight: 500; }
+window.den .bar menubutton.menu-item > button:hover,
+window.den .bar menubutton.menu-item > button:checked { background-color: rgba(255, 255, 255, 0.12); }
+window.den popover.menu > contents { padding: 6px; border-radius: 12px; background-color: rgba(30, 38, 36, 0.96); border: 1px solid rgba(255, 255, 255, 0.14); color: #ecefed; }
+window.den popover.menu modelbutton { min-height: 28px; padding: 0 10px; border-radius: 7px; color: #ecefed; }
+window.den popover.menu modelbutton:hover { background-color: rgba(111, 191, 154, 0.3); }
+window.den popover.menu modelbutton accelerator { color: #a2aaa6; margin-left: 24px; }
+window.den popover.menu separator { margin: 4px 6px; background-color: rgba(255, 255, 255, 0.1); }
+
+/* ---- launcher ---- */
+window.den .launcher { border-radius: 20px; background-color: rgba(30, 38, 36, 0.95); border: 1px solid rgba(255, 255, 255, 0.14); color: #ecefed; }
+.launcher-top { min-height: 58px; padding: 0 18px; border-bottom: 1px solid rgba(255, 255, 255, 0.08); }
+window.den .launcher-entry { font-size: 20px; color: #ecefed; background: none; }
+.kbd { padding: 2px 7px; border-radius: 5px; background-color: rgba(255, 255, 255, 0.08); border: 1px solid rgba(255, 255, 255, 0.12); font-size: 11px; font-weight: 600; color: #a2aaa6; }
+window.den .launcher-list { padding: 6px 8px; background: none; }
+window.den .launcher-list > row { padding: 0; border-radius: 9px; background: none; }
+window.den .launcher-list > row:selected { background-color: rgba(111, 191, 154, 0.25); }
+.hit { min-height: 40px; padding: 0 10px; }
+.hit-group { padding: 8px 10px 2px; font-size: 11px; font-weight: 600; color: #a2aaa6; }
+.hit-title { font-size: 14px; font-weight: 500; }
+.hit-sub { font-size: 12px; color: #a2aaa6; }
+.hit-tile { min-width: 26px; min-height: 26px; border-radius: 7px; }
+.hit-3d6fb0 { background-color: #3d6fb0; }
+.hit-c25a26 { background-color: #c25a26; }
+.hit-5b6461 { background-color: #5b6461; }
+.launcher-foot { min-height: 34px; padding: 0 18px; border-top: 1px solid rgba(255, 255, 255, 0.08); font-size: 11px; color: #a2aaa6; }
+
+/* ---- power menu ---- */
+window.den .power { min-width: 544px; padding: 24px 28px; border-radius: 24px; background-color: rgba(30, 38, 36, 0.95); border: 1px solid rgba(255, 255, 255, 0.14); color: #ecefed; }
+.power-avatar { min-width: 40px; min-height: 40px; border-radius: 20px; background-color: #6fbf9a; color: #0d211d; font-size: 17px; font-weight: 700; }
+.power-title { font-size: 16px; font-weight: 700; }
+.power-sub { font-size: 12px; color: #b3bbb7; }
+window.den .power-btn { padding: 16px 4px 14px; border-radius: 16px; border: 2px solid transparent; background-color: rgba(255, 255, 255, 0.05); }
+window.den .power-btn:hover { background-color: rgba(255, 255, 255, 0.1); }
+window.den .power-btn:focus-visible, window.den .power-btn:focus { background-color: rgba(255, 255, 255, 0.12); border-color: #6fbf9a; outline: none; }
+.power-circle { min-width: 48px; min-height: 48px; border-radius: 24px; background-color: rgba(255, 255, 255, 0.12); }
+window.den .power-btn:focus .power-circle { background-color: #6fbf9a; }
+.power-label { font-size: 12px; font-weight: 600; }
+.power-foot { font-size: 11px; color: #a2aaa6; }
+
+/* ---- notifications ---- */
+window.den button.clock { min-height: 26px; padding: 0 6px 0 8px; border-radius: 6px; background: none; box-shadow: none; color: #ecefed; font-weight: 500; font-feature-settings: "tnum"; }
+window.den button.clock:hover, window.den button.clock.on { background-color: rgba(255, 255, 255, 0.18); }
+window.den .nc { padding: 14px; border-radius: 22px; background-color: rgba(30, 38, 36, 0.95); border: 1px solid rgba(255, 255, 255, 0.14); color: #ecefed; }
+.nc-today { padding: 14px; border-radius: 16px; background-color: rgba(255, 255, 255, 0.08); }
+.nc-weekday { font-size: 12px; font-weight: 700; color: #e88a7d; letter-spacing: 0.04em; }
+.nc-day { font-size: 40px; font-weight: 600; }
+.nc-month { font-size: 12px; color: #b3bbb7; }
+.nc-head { padding: 6px 4px 0; }
+.nc-heading { font-size: 14px; font-weight: 700; }
+window.den .nc-clear { min-height: 24px; padding: 0 10px; border-radius: 12px; background-color: rgba(255, 255, 255, 0.1); box-shadow: none; color: #ecefed; font-size: 11px; font-weight: 600; }
+.nc-empty { padding: 30px 0; font-size: 12px; color: #b3bbb7; }
+window.den .note { padding: 12px; border-radius: 16px; background-color: rgba(255, 255, 255, 0.1); }
+window.den .note.stacked { box-shadow: 0 6px 0 -3px rgba(255, 255, 255, 0.06), 0 11px 0 -6px rgba(255, 255, 255, 0.04); margin-bottom: 11px; }
+window.den .note.banner { min-width: 330px; background-color: rgba(30, 38, 36, 0.95); border: 1px solid rgba(255, 255, 255, 0.14); }
+.note-tile { min-width: 32px; min-height: 32px; border-radius: 8px; background-color: #5b6461; }
+.note-title { font-size: 12px; font-weight: 700; }
+.note-when, .note-more { font-size: 11px; color: #b3bbb7; }
+.note-more { margin-top: 3px; }
+.note-body { font-size: 12px; color: #d4dad7; }
+window.den .note-close { min-width: 18px; min-height: 18px; padding: 0; border-radius: 9px; background: none; box-shadow: none; color: #b3bbb7; opacity: 0; }
+window.den .note:hover .note-close, window.den .note-close:focus-visible { opacity: 1; background-color: rgba(255, 255, 255, 0.12); }

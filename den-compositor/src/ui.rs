@@ -71,6 +71,8 @@ pub struct Ui {
     shader: GlesPixelProgram,
     /// The screen's scale: positions and sizes stay logical, pixels follow this.
     scale: f64,
+    /// Opacity of everything drawn.
+    alpha: f32,
 }
 
 impl Ui {
@@ -82,7 +84,7 @@ impl Ui {
             UniformName::new("border_width", UniformType::_1f),
         ];
         let shader = renderer.compile_custom_pixel_shader(SHADER, &uniforms).expect("rounded-box shader compiles");
-        Self { shader, scale: 1.0 }
+        Self { shader, scale: 1.0, alpha: 1.0 }
     }
 
     /// The same helpers, drawing for a screen at `scale`.
@@ -90,9 +92,17 @@ impl Ui {
         Self { scale, ..self.clone() }
     }
 
+    /// The same helpers, drawing at `alpha` opacity.
+    pub fn with_alpha(&self, alpha: f32) -> Self {
+        Self { alpha, ..self.clone() }
+    }
+
     /// A rounded box. `border` is drawn inside the area, `border_w` wide.
     pub fn rect(&self, area: Rectangle<i32, Logical>, fill: [f32; 4], border: [f32; 4], border_w: f32, radius: f32) -> DenElement {
-        let premul = |[r, g, b, a]: [f32; 4]| UniformValue::_4f(r * a, g * a, b * a, a);
+        let premul = |[r, g, b, a]: [f32; 4]| {
+            let a = a * self.alpha;
+            UniformValue::_4f(r * a, g * a, b * a, a)
+        };
         DenElement::Shader(PixelShaderElement::new(
             self.shader.clone(),
             area,
@@ -116,7 +126,7 @@ impl Ui {
 
     pub fn draw_label(&self, renderer: &mut GlesRenderer, label: &Label, at: Point<i32, Logical>) -> Option<DenElement> {
         let pos = at.to_f64().to_physical(self.scale);
-        MemoryRenderBufferRenderElement::from_buffer(renderer, pos, &label.buffer, None, None, Some(label.size), Kind::Unspecified)
+        MemoryRenderBufferRenderElement::from_buffer(renderer, pos, &label.buffer, Some(self.alpha), None, Some(label.size), Kind::Unspecified)
             .ok()
             .map(DenElement::Memory)
     }
@@ -133,7 +143,7 @@ impl Ui {
         // Surface elements ignore the scale for their size, so shrink them around the surface origin.
         let origin = (at.to_f64() - window.geometry().loc.to_f64().upscale(scale)).to_physical(self.scale).to_i32_round();
         let elements: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
-            window.render_elements(renderer, origin, Scale::from(self.scale), 1.0);
+            window.render_elements(renderer, origin, Scale::from(self.scale), self.alpha);
         let elements = elements.into_iter().map(|e| RescaleRenderElement::from_element(e, origin, scale));
         match clip {
             None => elements.map(DenElement::Thumb).collect(),

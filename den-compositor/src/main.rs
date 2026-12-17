@@ -4,8 +4,9 @@
 //! `den-compositor -c den-shell` starts the shell inside it.
 //! Keys: Super+Return terminal, Super+Q close window, Super+1..4 workspace,
 //! Super+Shift+1..4 move window there, Super+Tab overview, Super+L or Super+Shift+L lock,
-//! Alt+Tab / Alt+Shift+Tab switch windows, Super+Escape quit.
+//! Alt+Tab / Alt+Shift+Tab switch windows, Super+Space search, Super+Escape quit.
 
+mod anim;
 mod cursor;
 mod deco;
 mod display;
@@ -49,6 +50,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     event_loop.run(None, &mut state, |state| {
+        // Also here, not only after a frame: a hidden nested window draws none.
+        state.tick_anims();
         ipc::broadcast(state);
         let _ = state.display_handle.flush_clients();
     })?;

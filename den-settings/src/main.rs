@@ -562,8 +562,8 @@ fn settings_window(app: &gtk::Application) -> gtk::ApplicationWindow {
 
     let stack = gtk::Stack::new();
     stack.set_vexpand(true);
-    stack.add_named(&appearance(&look), Some("Weergave"));
     let link = Link::connect();
+    stack.add_named(&appearance(&look, link.clone()), Some("Weergave"));
     for (name, hero, sections) in pages(&sys) {
         // Inside Den the screens page is live; elsewhere it shows the design's sample.
         let page = match &link {
@@ -658,7 +658,7 @@ fn sidebar(win: &gtk::ApplicationWindow, user: &str) -> (gtk::Box, Vec<(&'static
 }
 
 /// The Weergave page.
-fn appearance(look: &Rc<Look>) -> gtk::ScrolledWindow {
+fn appearance(look: &Rc<Look>, link: Option<Rc<Link>>) -> gtk::ScrolledWindow {
     let page = vbox(16, "content");
 
     // Theme
@@ -726,7 +726,14 @@ fn appearance(look: &Rc<Look>) -> gtk::ScrolledWindow {
     // Effects
     let card = vbox(0, "card");
     for (i, (name, on)) in EFFECTS.iter().enumerate() {
-        card.append(&row(name, &switch(name, *on), if i == 0 { "row" } else { "row-divided" }));
+        let sw = switch(name, *on);
+        // Inside Den, Verminder beweging is live: Den and its shell fade instead of moving.
+        if let (Some(link), "Verminder beweging") = (&link, *name) {
+            sw.set_active(link.reduce_motion);
+            let link = link.clone();
+            sw.connect_active_notify(move |s| link.send(&DenCommand::SetReduceMotion(s.is_active())));
+        }
+        card.append(&row(name, &sw, if i == 0 { "row" } else { "row-divided" }));
     }
     page.append(&card);
 
@@ -937,6 +944,7 @@ fn displays() -> gtk::Box {
 struct Link {
     stream: RefCell<UnixStream>,
     screens: Vec<ScreenInfo>,
+    reduce_motion: bool,
 }
 
 impl Link {
@@ -949,7 +957,7 @@ impl Link {
         let mut line = String::new();
         BufReader::new(stream.try_clone().ok()?).read_line(&mut line).ok()?;
         let state: State = serde_json::from_str(&line).ok()?;
-        Some(Rc::new(Link { stream: RefCell::new(stream), screens: state.screens }))
+        Some(Rc::new(Link { stream: RefCell::new(stream), screens: state.screens, reduce_motion: state.reduce_motion }))
     }
 
     fn send(&self, cmd: &DenCommand) {

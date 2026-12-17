@@ -23,7 +23,7 @@ use smithay::{
     output::{Mode, Output, PhysicalProperties, Subpixel},
     reexports::calloop::EventLoop,
     render_elements,
-    utils::{Rectangle, Transform},
+    utils::{IsAlive, Logical, Point, Rectangle, Scale, Size, Transform},
     wayland::{dmabuf::DmabufFeedbackBuilder, shell::wlr_layer::Layer},
 };
 
@@ -122,6 +122,7 @@ pub fn create_dmabuf_global(state: &mut Den, renderer: &GlesRenderer) {
 /// After a frame is on screen: frame callbacks, cleanup, and confirming a pending lock.
 pub fn post_render(state: &mut Den, output: &Output) {
     state.confirm_lock();
+    state.tick_anims();
     let time = state.start_time.elapsed();
     // Each screen's vblank paces the windows on it.
     for window in state.space.elements().filter(|w| state.space.outputs_for_element(w).contains(output)) {
@@ -170,15 +171,12 @@ pub fn frame_elements(state: &Den, renderer: &mut GlesRenderer, ui: &Ui, output:
     // Overview and Alt+Tab live on the primary screen, at (0, 0), so their global positions are local ones.
     let primary = *output == state.output();
     let ui = &ui.at_scale(output.current_scale().fractional_scale());
-    // The overview covers the whole screen, bar and dock included.
-    if primary && state.overview_open() {
-        return overview::elements(state, renderer, ui);
-    }
     let scale = output.current_scale().fractional_scale().into();
-    let map = layer_map_for_output(output);
     let screen = state.space.output_geometry(output).unwrap_or_default();
     let origin = screen.loc;
-    let mut out = if primary { switcher::elements(state, renderer, ui, screen) } else { Vec::new() };
+    // Before `map` below: dock_centre locks the same layer map, and its lock is not re-entrant.
+    let dock = state.dock_centre() - origin.to_f64();
+    let map = layer_map_for_output(output);
     let push_layers = |out: &mut Vec<DenElement>, renderer: &mut GlesRenderer, layers: [Layer; 2]| {
         for layer in layers.into_iter().flat_map(|l| map.layers_on(l).rev()) {
             let Some(geo) = map.layer_geometry(layer) else { continue };
@@ -188,24 +186,78 @@ pub fn frame_elements(state: &Den, renderer: &mut GlesRenderer, ui: &Ui, output:
         }
     };
 
+    // The overview covers the whole screen, bar and dock included; while it opens the desktop shows through.
+    if primary && state.overview_open() {
+        let mut out = overview::elements(state, renderer, ui);
+        if state.overview_opening() {
+            push_layers(&mut out, renderer, [Layer::Overlay, Layer::Top]);
+            push_layers(&mut out, renderer, [Layer::Bottom, Layer::Background]);
+        }
+        return out;
+    }
+    let mut out = if primary { switcher::elements(state, renderer, ui, screen) } else { Vec::new() };
+
     push_layers(&mut out, renderer, [Layer::Overlay, Layer::Top]);
 
     let focused = state.seat.get_keyboard().and_then(|k| k.current_focus());
+    let slide_x = state.slide.as_ref().map_or(0.0, |s| s.offset());
     for window in state.space.elements().rev() {
         let Some(loc) = state.space.element_location(window) else { continue };
-        let loc = loc - origin; // drawn relative to this screen
+        // Drawn relative to this screen, sliding in during a workspace switch.
+        let loc = loc - origin + Point::from((slide_x.round() as i32, 0));
         let active = is_focused(window, focused.as_ref());
-        let render_loc = (loc - window.geometry().loc).to_physical_precise_round(scale);
-        let elems: Vec<WaylandSurfaceRenderElement<GlesRenderer>> = window.render_elements(renderer, render_loc, scale, 1.0);
-        out.extend(elems.into_iter().map(DenElement::Surface));
-        if deco::is_ssd(window) {
-            // The bar sits above the window, so draw order inside this window doesn't matter.
-            let title = crate::windows::toplevel_info(window).map(|(_, t)| t).unwrap_or_default();
-            out.extend(deco::elements(renderer, window, loc, active, scale, &title));
+        out.extend(window_elements(renderer, ui, window, loc, scale, active, state.anim_for(window), dock));
+    }
+    if let Some(slide) = &state.slide {
+        let dx = (slide_x - slide.dir * slide.width).round() as i32;
+        for (window, loc) in slide.outgoing.iter().filter(|(w, _)| w.alive()) {
+            out.extend(window_elements(renderer, ui, window, *loc - origin + Point::from((dx, 0)), scale, false, None, dock));
         }
     }
 
     push_layers(&mut out, renderer, [Layer::Bottom, Layer::Background]);
+    out
+}
+
+/// One window with its title bar at `loc` (screen-local), or as its animation has it right now.
+#[allow(clippy::too_many_arguments)]
+fn window_elements(
+    renderer: &mut GlesRenderer,
+    ui: &Ui,
+    window: &Window,
+    loc: Point<i32, Logical>,
+    scale: Scale<f64>,
+    active: bool,
+    anim: Option<&crate::anim::WindowAnim>,
+    dock: Point<f64, Logical>,
+) -> Vec<DenElement> {
+    let ssd = deco::is_ssd(window);
+    let Some(anim) = anim else {
+        let render_loc = (loc - window.geometry().loc).to_physical_precise_round(scale);
+        let elems: Vec<WaylandSurfaceRenderElement<GlesRenderer>> = window.render_elements(renderer, render_loc, scale, 1.0);
+        let mut out: Vec<DenElement> = elems.into_iter().map(DenElement::Surface).collect();
+        if ssd {
+            // The bar sits above the window, so draw order inside this window doesn't matter.
+            let title = crate::windows::toplevel_info(window).map(|(_, t)| t).unwrap_or_default();
+            out.extend(deco::elements(renderer, window, loc, active, scale, &title));
+        }
+        return out;
+    };
+    // Animating: the whole frame (title bar + content) scaled around its centre.
+    let bar = if ssd { deco::TITLE_H } else { 0 };
+    let size = window.geometry().size;
+    let frame = Rectangle::new((loc.x, loc.y - bar).into(), (size.w, size.h + bar).into());
+    let look = anim.look(frame, dock);
+    let ui = ui.with_alpha(look.alpha);
+    let frame_size = frame.size.to_f64().upscale(look.scale);
+    let top_left = look.centre - frame_size.downscale(2.0).to_point();
+    let content = (top_left + Point::from((0.0, bar as f64 * look.scale))).to_i32_round();
+    let mut out = ui.thumbnail(renderer, window, content, look.scale, None);
+    if ssd {
+        // shortcut: the title text and dots are left out for these few hundred ms; draw them scaled if it shows.
+        let bar_rect = Rectangle::new(top_left.to_i32_round(), Size::from((frame_size.w, bar as f64 * look.scale)).to_i32_round());
+        out.push(ui.rect(bar_rect, deco::bar_color(active), crate::ui::CLEAR, 0.0, 0.0));
+    }
     out
 }
 

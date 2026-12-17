@@ -27,12 +27,15 @@ const MAX_SCALE: f64 = 0.75;
 const CLOSE: i32 = 28;
 /// Pointer travel before a press on a window becomes a drag.
 const DRAG_START: f64 = 6.0;
+const OPEN_MS: f64 = 260.0;
 
 pub struct Overview {
     /// The window that had focus when the overview opened, to restore on cancel.
     focused: Option<u32>,
     pointer: Point<f64, Logical>,
     drag: Option<Drag>,
+    /// Opening: windows move to their places, the rest fades in.
+    opened: crate::anim::Timer,
 }
 
 struct Drag {
@@ -123,6 +126,10 @@ impl Den {
         self.overview.is_some()
     }
 
+    pub fn overview_opening(&self) -> bool {
+        self.overview.as_ref().is_some_and(|o| !o.opened.done())
+    }
+
     pub fn toggle_overview(&mut self) {
         if self.overview.is_some() {
             self.close_overview(None);
@@ -136,7 +143,7 @@ impl Den {
         self.switcher = None;
         // No client gets keys while the overview is up; Den handles Escape itself.
         keyboard.set_focus(self, None, SERIAL_COUNTER.next_serial());
-        self.overview = Some(Overview { focused, pointer, drag: None });
+        self.overview = Some(Overview { focused, pointer, drag: None, opened: crate::anim::Timer::new(OPEN_MS) });
     }
 
     /// Closes the overview and focuses `pick`, or what had focus before.
@@ -204,6 +211,13 @@ impl Den {
 /// The whole overview screen, front to back.
 pub fn elements(state: &Den, renderer: &mut GlesRenderer, ui: &Ui) -> Vec<DenElement> {
     let Some(ov) = &state.overview else { return Vec::new() };
+    // Windows move from where they are to their slot; everything else fades in.
+    let (e, fade) = if state.reduce_motion {
+        (1.0, crate::anim::EASE_OUT.at(ov.opened.within(140.0)))
+    } else {
+        (crate::anim::OPEN.at(ov.opened.t()), crate::anim::EASE_OUT.at(ov.opened.t()))
+    };
+    let (windows_ui, ui) = (ui, &ui.with_alpha(fade as f32));
     let layout = state.overview_layout();
     let screen = state.screen();
     let mut out = Vec::new();
@@ -212,7 +226,7 @@ pub fn elements(state: &Den, renderer: &mut GlesRenderer, ui: &Ui) -> Vec<DenEle
     let dragging = ov.drag.as_ref().filter(|d| (ov.pointer - d.start).x.hypot((ov.pointer - d.start).y) >= DRAG_START);
     if let Some(d) = dragging {
         if let Some((w, _, scale)) = layout.windows.iter().find(|(w, ..)| window_id(w) == d.id) {
-            out.extend(ui.thumbnail(renderer, w, (ov.pointer - d.grab).to_i32_round(), *scale, None));
+            out.extend(windows_ui.thumbnail(renderer, w, (ov.pointer - d.grab).to_i32_round(), *scale, None));
         }
     }
 
@@ -249,7 +263,10 @@ pub fn elements(state: &Den, renderer: &mut GlesRenderer, ui: &Ui) -> Vec<DenEle
         } else {
             out.push(ui.rect(grow(*rect, 1), CLEAR, rgba(255, 255, 255, 0.12), 1.0, 12.0));
         }
-        out.extend(ui.thumbnail(renderer, window, rect.loc, *scale, None));
+        let real = state.space.element_geometry(window).unwrap_or(*rect);
+        let lerp = |a: i32, b: i32| a as f64 + (b - a) as f64 * e;
+        let at = Point::from((lerp(real.loc.x, rect.loc.x), lerp(real.loc.y, rect.loc.y))).to_i32_round();
+        out.extend(windows_ui.thumbnail(renderer, window, at, 1.0 + (*scale - 1.0) * e, None));
     }
 
     // Workspace strip: live miniatures of every workspace.

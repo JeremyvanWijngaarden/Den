@@ -2,12 +2,14 @@
 //! `den-shell --lock` is the lock screen instead (started by den-compositor).
 
 mod lock;
+mod notify;
+mod panels;
 
 use gtk::prelude::*;
-use gtk::{glib, Align, Orientation};
+use gtk::{gio, glib, Align, Orientation};
 use den_ipc::{Command as DenCommand, State};
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::process::Command;
@@ -51,17 +53,40 @@ fn main() -> glib::ExitCode {
     if std::env::args().any(|a| a == "--lock") {
         return lock::run_lock();
     }
-    let app = gtk::Application::builder().application_id("dev.den.Shell").build();
-    app.connect_activate(|app| {
+    // `den-shell --launcher` (Super+Space) hands its command line to the running shell and exits.
+    let app = gtk::Application::builder().application_id("dev.den.Shell").flags(gio::ApplicationFlags::HANDLES_COMMAND_LINE).build();
+    app.connect_command_line(|app, cmd| {
         if app.windows().is_empty() {
             load_css();
             let hub = Hub::connect();
-            let cc = control_center(app);
-            bar(app, &cc, &hub);
+            hub.on_change(|state| REDUCE.set(state.reduce_motion));
+            let notes = notify::Notes::start(app);
+            let nc = notify::center(app, &notes);
+            let cc = control_center(app, &hub, &notes);
+            bar(app, &cc, &nc, &hub);
             dock(app, &hub);
         }
+        if cmd.arguments().iter().any(|a| a == "--launcher") {
+            panels::launcher(app);
+        }
+        glib::ExitCode::SUCCESS
     });
     app.run()
+}
+
+thread_local! {
+    /// Verminder beweging, as Den last reported it.
+    static REDUCE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Plays the design's panel opening each time `w` appears: 160 ms grow from 96% and fade in,
+/// or only a 140 ms fade with Verminder beweging.
+fn panel_in(w: &impl IsA<gtk::Widget>) {
+    w.connect_map(|w| w.add_css_class(if REDUCE.get() { "fade-in" } else { "panel-in" }));
+    w.connect_unmap(|w| {
+        w.remove_css_class("panel-in");
+        w.remove_css_class("fade-in");
+    });
 }
 
 fn load_css() {
@@ -216,16 +241,19 @@ fn layer_window(app: &gtk::Application, namespace: &str, layer: Layer, anchors: 
 
 // ---------- top bar ----------
 
-fn bar(app: &gtk::Application, cc: &gtk::ApplicationWindow, hub: &Rc<Hub>) {
+fn bar(app: &gtk::Application, cc: &gtk::ApplicationWindow, nc: &gtk::ApplicationWindow, hub: &Rc<Hub>) {
     let win = layer_window(app, "den-bar", Layer::Top, &[Edge::Top, Edge::Left, Edge::Right]);
     win.auto_exclusive_zone_enable();
 
     let menu = hbox(4, "");
-    menu.append(&button(&svg(LOGO, ACCENT, 16), "Systeemmenu", "bar-btn"));
+    let logo = button(&svg(LOGO, ACCENT, 16), "Systeemmenu", "bar-btn");
+    let (a, h) = (app.clone(), hub.clone());
+    logo.connect_clicked(move |_| panels::power_menu(&a, &h));
+    menu.append(&logo);
     let app_name = label("Den", "app-name");
     menu.append(&app_name);
-    for item in ["Shell", "Wijzig", "Weergave", "Venster", "Help"] {
-        menu.append(&label(item, "menu-item"));
+    for m in bar_menus(&win, app, hub) {
+        menu.append(&m);
     }
 
     let status = hbox(6, "");
@@ -263,22 +291,41 @@ fn bar(app: &gtk::Application, cc: &gtk::ApplicationWindow, hub: &Rc<Hub>) {
     let cc_btn = button(&icon(SWITCHES, FG, 16), "Bedieningspaneel", "bar-btn");
     for (name, d) in [("Wifi", WIFI), ("Geluid", SPEAKER)] {
         let b = button(&icon(d, FG, 16), name, "bar-btn");
-        let cc = cc.clone();
-        b.connect_clicked(move |_| toggle_window(&cc));
+        let (cc, n) = (cc.clone(), nc.clone());
+        b.connect_clicked(move |_| {
+            n.set_visible(false);
+            toggle_window(&cc);
+        });
         status.append(&b);
     }
-    // shortcut: search has no launcher behind it yet.
-    status.append(&button(&icon(SEARCH, FG, 16), "Zoeken", "bar-btn"));
-    let c = cc.clone();
-    cc_btn.connect_clicked(move |_| toggle_window(&c));
+    let search = button(&icon(SEARCH, FG, 16), "Zoeken", "bar-btn");
+    let a = app.clone();
+    search.connect_clicked(move |_| panels::launcher(&a));
+    status.append(&search);
+    let (c, n) = (cc.clone(), nc.clone());
+    cc_btn.connect_clicked(move |_| {
+        n.set_visible(false);
+        toggle_window(&c);
+    });
     let b = cc_btn.clone();
     cc.connect_visible_notify(move |w| {
         if w.is_visible() { b.add_css_class("on") } else { b.remove_css_class("on") }
     });
     status.append(&cc_btn);
 
-    let clock = label("", "clock");
-    status.append(&clock);
+    // The clock opens the Meldingencentrum, one panel at a time on the right.
+    let clock = label("", "");
+    let clock_btn = button(&clock, "Meldingencentrum", "clock");
+    let (c, n) = (cc.clone(), nc.clone());
+    clock_btn.connect_clicked(move |_| {
+        c.set_visible(false);
+        toggle_window(&n);
+    });
+    let b = clock_btn.clone();
+    nc.connect_visible_notify(move |w| {
+        if w.is_visible() { b.add_css_class("on") } else { b.remove_css_class("on") }
+    });
+    status.append(&clock_btn);
     tick(move |now| {
         let day = DAYS[now.day_of_week() as usize - 1];
         let month = MONTHS[now.month() as usize - 1];
@@ -291,6 +338,98 @@ fn bar(app: &gtk::Application, cc: &gtk::ApplicationWindow, hub: &Rc<Hub>) {
     row.set_end_widget(Some(&status));
     win.set_child(Some(&row));
     win.present();
+}
+
+/// Shell, Wijzig, Weergave, Venster and Help: Den's own actions, on the focused window where it applies.
+fn bar_menus(win: &gtk::ApplicationWindow, app: &gtk::Application, hub: &Rc<Hub>) -> Vec<gtk::MenuButton> {
+    let group = gio::SimpleActionGroup::new();
+    let add = |name: &str, param: Option<&glib::VariantTy>, f: Box<dyn Fn(Option<&glib::Variant>)>| {
+        let action = gio::SimpleAction::new(name, param);
+        action.connect_activate(move |_, v| f(v));
+        group.add_action(&action);
+    };
+    let send = |cmd: DenCommand| {
+        let h = hub.clone();
+        Box::new(move |_: Option<&glib::Variant>| { h.send(cmd.clone()); }) as Box<dyn Fn(Option<&glib::Variant>)>
+    };
+    let num = |v: Option<&glib::Variant>| v.and_then(|v| v.get::<i32>()).filter(|n| (0..4).contains(n)).map(|n| n as usize);
+    add("settings", None, Box::new(|_| run("den-settings")));
+    add("lock", None, send(DenCommand::Lock));
+    let (a, h) = (app.clone(), hub.clone());
+    add("power", None, Box::new(move |_| panels::power_menu(&a, &h)));
+    let a = app.clone();
+    add("search", None, Box::new(move |_| panels::launcher(&a)));
+    add("terminal", None, Box::new(|_| run("kitty")));
+    add("overview", None, send(DenCommand::Overview));
+    add("minimize", None, send(DenCommand::Minimize));
+    add("maximize", None, send(DenCommand::Maximize));
+    add("close", None, send(DenCommand::Close));
+    let h = hub.clone();
+    add("ctrl", Some(glib::VariantTy::STRING), Box::new(move |v| {
+        if let Some(c) = v.and_then(|v| v.str()).and_then(|s| s.chars().next()) {
+            h.send(DenCommand::Ctrl(c));
+        }
+    }));
+    let h = hub.clone();
+    add("workspace", Some(glib::VariantTy::INT32), Box::new(move |v| {
+        if let Some(n) = num(v) {
+            h.send(DenCommand::Workspace(n));
+        }
+    }));
+    let h = hub.clone();
+    add("move", Some(glib::VariantTy::INT32), Box::new(move |v| {
+        if let Some(n) = num(v) {
+            h.send(DenCommand::MoveTo(n));
+        }
+    }));
+    win.insert_action_group("den", Some(&group));
+
+    // (label, detailed action, shortcut shown); an empty action starts a new section.
+    let menu = |items: &[(&str, &str, &str)]| {
+        let menu = gio::Menu::new();
+        let mut section = gio::Menu::new();
+        for (text, action, accel) in items {
+            if action.is_empty() {
+                menu.append_section(None, &section);
+                section = gio::Menu::new();
+                continue;
+            }
+            let item = gio::MenuItem::new(Some(text), Some(&format!("den.{action}")));
+            if !accel.is_empty() {
+                item.set_attribute_value("accel", Some(&accel.to_variant()));
+            }
+            section.append_item(&item);
+        }
+        menu.append_section(None, &section);
+        menu
+    };
+    let workspaces: Vec<(String, String, String)> =
+        (0..4).map(|n| (format!("Werkruimte {}", n + 1), format!("workspace({n})"), format!("<Super>{}", n + 1))).collect();
+    let moves: Vec<(String, String, String)> =
+        (0..4).map(|n| (format!("Naar werkruimte {}", n + 1), format!("move({n})"), format!("<Super><Shift>{}", n + 1))).collect();
+    fn borrow(v: &[(String, String, String)]) -> Vec<(&str, &str, &str)> {
+        v.iter().map(|(a, b, c)| (a.as_str(), b.as_str(), c.as_str())).collect()
+    }
+    let sep = ("", "", "");
+    let menus = [
+        ("Shell", menu(&[("Instellingen\u{2026}", "settings", ""), ("Zoeken\u{2026}", "search", "<Super>space"), sep, ("Vergrendelen", "lock", "<Super>l"), ("Afmelden\u{2026}", "power", "")])),
+        ("Wijzig", menu(&[
+            ("Ongedaan maken", "ctrl::z", "<Ctrl>z"),
+            sep,
+            ("Knippen", "ctrl::x", "<Ctrl>x"),
+            ("Kopi\u{eb}ren", "ctrl::c", "<Ctrl>c"),
+            ("Plakken", "ctrl::v", "<Ctrl>v"),
+            sep,
+            ("Alles selecteren", "ctrl::a", "<Ctrl>a"),
+        ])),
+        ("Weergave", menu(&[[("Overzicht", "overview", "<Super>Tab"), sep].as_slice(), &borrow(&workspaces)].concat())),
+        ("Venster", menu(&[[("Minimaliseren", "minimize", ""), ("Maximaliseren", "maximize", ""), ("Sluiten", "close", "<Super>q"), sep].as_slice(), &borrow(&moves)].concat())),
+        ("Help", menu(&[("Terminal openen", "terminal", "<Super>Return"), ("Zoeken", "search", "<Super>space"), ("Overzicht", "overview", "<Super>Tab"), ("Vergrendelen", "lock", "<Super>l")])),
+    ];
+    menus
+        .into_iter()
+        .map(|(name, model)| gtk::MenuButton::builder().label(name).menu_model(&model).css_classes(["menu-item"]).build())
+        .collect()
 }
 
 fn toggle_window(win: &gtk::ApplicationWindow) {
@@ -316,16 +455,22 @@ fn dock(app: &gtk::Application, hub: &Rc<Hub>) {
     win.set_margin(Edge::Bottom, 10);
 
     let row = hbox(8, "dock");
+    row.set_valign(Align::End);
+    // Tiles grow under the pointer (magnification), with their icon.
+    let tiles: Rc<RefCell<Vec<(gtk::Widget, Option<gtk::Image>)>>> = Rc::default();
     for (i, (name, _, fg, d, cmd, app_id)) in DOCK_APPS.iter().enumerate() {
         if i == 5 {
             row.append(&dock_slot(&calendar_tile()).0);
         }
-        let b = button(&icon(d, fg, 28), name, "tile");
+        let img = icon(d, fg, 28);
+        let b = button(&img, name, "tile");
+        b.set_tooltip_text(Some(name));
+        tiles.borrow_mut().push((b.clone().upcast(), Some(img)));
         b.add_css_class(&format!("tile-{i}"));
         if *fg != WHITE {
             b.add_css_class("tile-dark"); // the near-black terminal tile needs an outline
         }
-        let h = hub.clone();
+        let (h, tile) = (hub.clone(), b.clone());
         b.connect_clicked(move |_| {
             // A running app comes forward (cycling through its windows); otherwise start it.
             let target = {
@@ -334,14 +479,17 @@ fn dock(app: &gtk::Application, hub: &Rc<Hub>) {
                 let next = mine.iter().position(|w| w.focused).map_or(0, |i| (i + 1) % mine.len().max(1));
                 mine.get(next).map(|w| w.id)
             };
-            if !target.is_some_and(|id| h.send(DenCommand::Focus(id))) {
+            if !target.is_some_and(|id| h.send(DenCommand::Focus(id))) && !cmd.is_empty() {
                 run(cmd);
+                bounce(&tile, if app_id.is_empty() { 1 } else { 10 });
             }
         });
         let (slot, dot) = dock_slot(&b);
+        let tile = b.clone();
         hub.on_change(move |state| {
             if !app_id.is_empty() && state.windows.iter().any(|w| w.app_id == *app_id) {
                 dot.add_css_class("running");
+                tile.remove_css_class("launching"); // the first window is there
             } else {
                 dot.remove_css_class("running");
             }
@@ -352,13 +500,88 @@ fn dock(app: &gtk::Application, hub: &Rc<Hub>) {
     sep.set_valign(Align::Start);
     row.append(&sep);
     for (name, d, cmd) in DOCK_PLACES {
-        let b = button(&icon(d, FG, 28), name, "tile");
+        let img = icon(d, FG, 28);
+        let b = button(&img, name, "tile");
+        b.set_tooltip_text(Some(name));
+        tiles.borrow_mut().push((b.clone().upcast(), Some(img)));
         b.add_css_class("tile-place");
         b.connect_clicked(move |_| run(cmd));
         row.append(&dock_slot(&b).0);
     }
-    win.set_child(Some(&row));
+    magnify(&row, tiles);
+
+    // Room above the dock for the bounce; clicks there go to the windows below.
+    let column = vbox(0, "");
+    column.set_margin_top(BOUNCE_ROOM);
+    column.append(&row);
+    win.set_child(Some(&column));
+    let r = row.clone();
+    win.connect_realize(move |win| {
+        let (w, r) = (win.clone(), r.clone());
+        if let Some(surface) = win.surface() {
+            surface.connect_layout(move |_, _, _| clip_input(&w, &r));
+        }
+    });
     win.present();
+}
+
+const BOUNCE_ROOM: i32 = 24;
+
+/// Only `area` of `win` takes pointer input.
+fn clip_input(win: &gtk::ApplicationWindow, area: &impl IsA<gtk::Widget>) {
+    let (Some(surface), Some(b)) = (win.surface(), area.compute_bounds(win)) else { return };
+    let r = gtk::cairo::RectangleInt::new(b.x() as i32, b.y() as i32, b.width().ceil() as i32, b.height().ceil() as i32);
+    surface.set_input_region(Some(&gtk::cairo::Region::create_rectangle(&r)));
+}
+
+/// The design's "App starten": the tile jumps (20 px, then 10 px) each second until the app's first
+/// window shows up, or for at most `secs`. Not with Verminder beweging.
+fn bounce(tile: &gtk::Button, secs: u32) {
+    if REDUCE.get() {
+        return;
+    }
+    tile.add_css_class("launching");
+    let t = tile.clone();
+    glib::timeout_add_seconds_local_once(secs, move || t.remove_css_class("launching"));
+}
+
+/// Dock magnification: up to 155% with a cosine fall-off over 150 px around the pointer.
+fn magnify(row: &gtk::Box, tiles: Rc<RefCell<Vec<(gtk::Widget, Option<gtk::Image>)>>>) {
+    const BASE: f64 = 54.0;
+    const ICON: f64 = 28.0;
+    let centres: Rc<RefCell<Vec<f64>>> = Rc::default();
+    let motion = gtk::EventControllerMotion::new();
+    let (t, c, r) = (tiles.clone(), centres.clone(), row.clone());
+    // Centres are measured at rest, relative to the dock's middle: the dock grows evenly both ways.
+    motion.connect_enter(move |_, _, _| {
+        let mid = r.width() as f64 / 2.0;
+        *c.borrow_mut() = t.borrow().iter().filter_map(|(w, _)| w.compute_bounds(&r)).map(|b| (b.x() + b.width() / 2.0) as f64 - mid).collect();
+    });
+    let (t, c, r) = (tiles.clone(), centres.clone(), row.clone());
+    motion.connect_motion(move |_, x, _| {
+        if REDUCE.get() {
+            return;
+        }
+        let hx = x - r.width() as f64 / 2.0;
+        for ((tile, img), centre) in t.borrow().iter().zip(c.borrow().iter()) {
+            let near = (1.0 - (hx - centre).abs() / 150.0).max(0.0);
+            let s = 1.0 + 0.55 * (0.5 - 0.5 * (std::f64::consts::PI * near).cos());
+            let size = (BASE * s).round() as i32;
+            tile.set_size_request(size, size);
+            if let Some(img) = img {
+                img.set_pixel_size((ICON * s).round() as i32);
+            }
+        }
+    });
+    motion.connect_leave(move |_| {
+        for (tile, img) in tiles.borrow().iter() {
+            tile.set_size_request(-1, -1);
+            if let Some(img) = img {
+                img.set_pixel_size(ICON as i32);
+            }
+        }
+    });
+    row.add_controller(motion);
 }
 
 /// A tile with the running-app dot under it; returns the slot and the dot.
@@ -389,7 +612,7 @@ fn calendar_tile() -> gtk::Box {
 
 // ---------- control center ----------
 
-fn control_center(app: &gtk::Application) -> gtk::ApplicationWindow {
+fn control_center(app: &gtk::Application, hub: &Rc<Hub>, notes: &Rc<notify::Notes>) -> gtk::ApplicationWindow {
     let win = layer_window(app, "den-control-center", Layer::Overlay, &[Edge::Top, Edge::Right]);
     win.set_margin(Edge::Top, 8);
     win.set_margin(Edge::Right, 12);
@@ -405,6 +628,7 @@ fn control_center(app: &gtk::Application) -> gtk::ApplicationWindow {
     win.add_controller(keys);
 
     let panel = vbox(10, "cc");
+    panel_in(&panel);
 
     let top = gtk::Grid::builder().column_spacing(10).column_homogeneous(true).build();
     let toggles = vbox(6, "card");
@@ -412,7 +636,7 @@ fn control_center(app: &gtk::Application) -> gtk::ApplicationWindow {
     let bt_on = output("bluetoothctl show").is_some_and(|s| s.contains("Powered: yes"));
     toggles.append(&toggle("Wifi", WIFI, wifi_on, "nmcli radio wifi on", "nmcli radio wifi off"));
     toggles.append(&toggle("Bluetooth", "M7 7l10 10-5 4V3l5 4L7 17", bt_on, "bluetoothctl power on", "bluetoothctl power off"));
-    // shortcut: VPN, Niet storen and Nachtlicht only flip their look; wire them to a VPN profile, notification daemon and gamma tool later.
+    // shortcut: VPN and Nachtlicht only flip their look; wire them to a VPN profile and a gamma tool later.
     toggles.append(&toggle("VPN", "M12 3l7 3v5c0 4.5-3 8-7 10-4-2-7-5.5-7-10V6z", false, "", ""));
     top.attach(&toggles, 0, 0, 1, 1);
 
@@ -421,7 +645,11 @@ fn control_center(app: &gtk::Application) -> gtk::ApplicationWindow {
     dnd.append(&circle(&icon("M20 14.5A8 8 0 1 1 9.5 4a6.5 6.5 0 0 0 10.5 10.5z", FG, 15)));
     dnd.append(&label("Niet storen", "title"));
     let dnd = button(&dnd, "Niet storen", "card-btn");
-    dnd.connect_clicked(|b| flip_class(b, "on"));
+    let n = notes.clone();
+    dnd.connect_clicked(move |b| {
+        flip_class(b, "on");
+        n.dnd.set(b.has_css_class("on"));
+    });
     quick.attach(&dnd, 0, 0, 2, 1);
     let night = tile_button("Nachtlicht", &icon(SUN, ACCENT, 18));
     night.connect_clicked(|b| flip_class(b, "on"));
@@ -437,9 +665,49 @@ fn control_center(app: &gtk::Application) -> gtk::ApplicationWindow {
     let volume = output("wpctl get-volume @DEFAULT_AUDIO_SINK@").and_then(|s| parse_wpctl(&s));
     panel.append(&slider("Geluid", "M4 9.5h3.5L12 5.5v13l-4.5-4H4zM15.5 9a4 4 0 0 1 0 6", volume, |v| format!("wpctl set-volume @DEFAULT_AUDIO_SINK@ {v}%")));
     panel.append(&media(&win));
+    panel.append(&session_row(&win, hub));
 
     win.set_child(Some(&panel));
     win
+}
+
+/// Vergrendelen and Afmelden. Afmelden closes every app, so it takes a second click within 4 seconds.
+fn session_row(win: &gtk::ApplicationWindow, hub: &Rc<Hub>) -> gtk::Box {
+    let row = gtk::Box::builder().spacing(10).homogeneous(true).build();
+    let pill = |d: &str, text: &str| {
+        let b = hbox(9, "");
+        b.append(&circle(&icon(d, FG, 15)));
+        let l = label(text, "title");
+        b.append(&l);
+        (button(&b, text, "card-btn"), l)
+    };
+    let (lock, _) = pill("M7 11V8a5 5 0 0 1 10 0v3M6 11h12v9H6z", "Vergrendelen");
+    let (h, w) = (hub.clone(), win.clone());
+    lock.connect_clicked(move |_| {
+        w.set_visible(false);
+        h.send(DenCommand::Lock);
+    });
+    let (logout, text) = pill("M15 4h4v16h-4M10 8l-4 4 4 4M6 12h10", "Afmelden");
+    let armed = Rc::new(Cell::new(false));
+    let h = hub.clone();
+    logout.connect_clicked(move |b| {
+        if armed.get() {
+            h.send(DenCommand::Quit);
+            return;
+        }
+        armed.set(true);
+        b.add_css_class("on");
+        text.set_text("Nogmaals: alle apps sluiten");
+        let (armed, b, text) = (armed.clone(), b.clone(), text.clone());
+        glib::timeout_add_seconds_local_once(4, move || {
+            armed.set(false);
+            b.remove_css_class("on");
+            text.set_text("Afmelden");
+        });
+    });
+    row.append(&lock);
+    row.append(&logout);
+    row
 }
 
 fn flip_class(w: &impl IsA<gtk::Widget>, class: &str) {
