@@ -321,6 +321,9 @@ fn bar(app: &gtk::Application, cc: &gtk::ApplicationWindow, nc: &gtk::Applicatio
     status.append(&tray.row);
     status.append(&sep);
     std::mem::forget(tray); // lives as long as the bar
+    if let Some(dir) = battery_dir() {
+        status.append(&battery(dir));
+    }
     let cc_btn = button(&icon(SWITCHES, FG, 16), "Bedieningspaneel", "bar-btn");
     for (name, d) in [("Wifi", WIFI), ("Geluid", SPEAKER)] {
         let b = button(&icon(d, FG, 16), name, "bar-btn");
@@ -691,6 +694,69 @@ fn magnify(row: &gtk::Box, tiles: Rc<RefCell<Vec<(gtk::Widget, Option<(gtk::Imag
     row.add_controller(motion);
 }
 
+/// The laptop's own battery, if there is one (a mouse's battery reports scope "Device").
+fn battery_dir() -> Option<std::path::PathBuf> {
+    let read = |p: std::path::PathBuf| std::fs::read_to_string(p).unwrap_or_default().trim().to_owned();
+    std::fs::read_dir("/sys/class/power_supply").ok()?.flatten().map(|e| e.path()).find(|p| {
+        read(p.join("type")) == "Battery" && read(p.join("scope")) != "Device" && p.join("capacity").exists()
+    })
+}
+
+/// Battery in the bar: an outline filled to the charge, green with a bolt while charging, red when
+/// low; the percentage in its tooltip.
+fn battery(dir: std::path::PathBuf) -> gtk::Image {
+    let img = gtk::Image::new();
+    img.add_css_class("bar-icon");
+    let (i, shown) = (img.clone(), Cell::new(None));
+    let update = move || {
+        let read = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap_or_default().trim().to_owned();
+        let pct: u32 = read("capacity").parse().unwrap_or(0);
+        let charging = matches!(read("status").as_str(), "Charging" | "Full");
+        // UPower signals about every second while charging; redraw only on a visible change.
+        if shown.replace(Some((pct, charging))) == Some((pct, charging)) {
+            return glib::ControlFlow::Continue;
+        }
+        let paintable = gtk::Svg::from_bytes(&glib::Bytes::from_owned(battery_svg(pct, charging)));
+        i.set_paintable(Some(&paintable));
+        let state = if charging { "laadt op" } else { "op batterij" };
+        let text = format!("Batterij {pct}% ({state})");
+        i.set_tooltip_text(Some(&text));
+        i.update_property(&[gtk::accessible::Property::Label(&text)]);
+        glib::ControlFlow::Continue
+    };
+    update();
+    // Real time: UPower signals every change (charger in or out, each percent). Without UPower, a poll.
+    let update = Rc::new(update);
+    let u = update.clone();
+    let watch = gio::bus_get_sync(gio::BusType::System, gio::Cancellable::NONE).map(|bus| {
+        bus.subscribe_to_signal(
+            Some("org.freedesktop.UPower"),
+            Some("org.freedesktop.DBus.Properties"),
+            Some("PropertiesChanged"),
+            Some("/org/freedesktop/UPower/devices/DisplayDevice"),
+            None,
+            gio::DBusSignalFlags::NONE,
+            move |_| {
+                u();
+            },
+        )
+    });
+    std::mem::forget(watch); // as long as the bar
+    glib::timeout_add_seconds_local(60, move || update());
+    img.set_pixel_size(22);
+    img
+}
+
+fn battery_svg(pct: u32, charging: bool) -> String {
+    let pct = pct.min(100);
+    let fill = if charging { ACCENT } else if pct <= 20 { "#e8604f" } else { FG };
+    let w = (15.0 * pct as f64 / 100.0).max(1.5);
+    let bolt = if charging { r##"<path d="M12.6 6.5l-3 5.2h2.4l-1 4.8 3.5-6h-2.6z" fill="#0d211d" stroke="#0d211d" stroke-width="0.6" stroke-linejoin="round"/>"## } else { "" };
+    format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><rect x="2" y="7" width="18" height="10" rx="2.5" fill="none" stroke="{FG}" stroke-opacity="0.6" stroke-width="1.3"/><rect x="20.8" y="10" width="1.6" height="4" rx="0.8" fill="{FG}" fill-opacity="0.6"/><rect x="3.5" y="8.5" width="{w:.1}" height="7" rx="1.3" fill="{fill}"/>{bolt}</svg>"##
+    )
+}
+
 /// Brings an app's next window forward (cycling through them); false when it has none.
 fn focus_next(hub: &Hub, app_id: &str) -> bool {
     let target = {
@@ -996,6 +1062,8 @@ fn parse_wpctl(s: &str) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+
 
     #[test]
     fn running_apps_without_a_pin_once_each_in_order() {
