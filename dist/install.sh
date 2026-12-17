@@ -16,7 +16,7 @@ need xdg-user-dir "xdg-user-dirs  (screenshot folder)"
 need wpctl "wireplumber  (volume)"
 need brightnessctl "brightnessctl  (screen brightness)"
 need kitty "kitty  (Super+Return terminal)"
-need xwayland-satellite "xwayland-satellite  (X11 apps: JetBrains IDEs set to X11, Steam, ...)"
+need Xwayland "xorg-xwayland  (X11 apps: JetBrains IDEs set to X11, Steam, ...)"
 command -v ksecretd >/dev/null 2>&1 || command -v kwalletd6 >/dev/null 2>&1 || command -v gnome-keyring-daemon >/dev/null 2>&1 ||
     missing="$missing\n  gnome-keyring  (app passwords; without it Chrome and Electron apps store them under a public key)"
 # gnome-keyring opens with the login password only when the login screen's PAM starts it.

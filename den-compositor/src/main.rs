@@ -24,6 +24,7 @@ mod text;
 mod udev;
 mod ui;
 mod windows;
+mod xwayland;
 
 use smithay::reexports::{calloop::EventLoop, wayland_server::Display};
 
@@ -52,6 +53,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     tracing::info!("listening on WAYLAND_DISPLAY={}", state.socket_name.to_string_lossy());
 
+    // Before the session command below, so it and everything it starts gets DISPLAY.
+    xwayland::start(&event_loop.handle(), &mut state);
+
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let [flag, cmd] = args.as_slice() {
         if flag == "-c" || flag == "--command" {
@@ -62,6 +66,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     event_loop.run(None, &mut state, |state| {
         // Also here, not only after a frame: a hidden nested window draws none.
         state.tick_anims();
+        state.sync_x11();
         if std::mem::take(&mut state.dirty) {
             if let Some(wake) = &state.wake {
                 wake.ping();

@@ -160,3 +160,6 @@ window.settings .wall { min-height: 82px; border-radius: 9px; border: 3px solid 
 .monitor.external { border: 2px solid rgba(255, 255, 255, 0.2); background-color: #24302c; }
 .monitor-bar { border-radius: 2px; background-color: rgba(8, 18, 16, 0.6); }
 .monitor-name { font-size: 12px; font-weight: 600; }
+
+/* password dialog */
+.dialog { padding: 20px; }

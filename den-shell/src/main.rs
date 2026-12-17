@@ -496,6 +496,8 @@ fn dock(app: &gtk::Application, hub: &Rc<Hub>, apps: &Rc<apps::Apps>) {
     row.set_halign(Align::Center);
     // Tiles grow under the pointer (magnification), with their icon.
     let tiles: Rc<RefCell<Vec<(gtk::Widget, Option<(gtk::Image, i32)>)>>> = Rc::default();
+    // Every app tile by app_id, for Den to aim open and minimise animations at.
+    let icons: Rc<RefCell<Vec<(String, gtk::Widget)>>> = Rc::default();
     let apps_tile = apps::dock_tile(apps);
     apps.set_origin(&apps_tile, &win);
     let art = apps_tile.child().and_then(|c| c.downcast::<gtk::Image>().ok()).map(|i| (i, 30));
@@ -520,18 +522,14 @@ fn dock(app: &gtk::Application, hub: &Rc<Hub>, apps: &Rc<apps::Apps>) {
         b.add_css_class(&format!("tile-{i}"));
         let (h, tile) = (hub.clone(), b.clone());
         b.connect_clicked(move |_| {
-            // A running app comes forward (cycling through its windows); otherwise start it.
-            let target = {
-                let state = h.state.borrow();
-                let mine: Vec<_> = state.windows.iter().filter(|w| !app_id.is_empty() && w.app_id == *app_id).collect();
-                let next = mine.iter().position(|w| w.focused).map_or(0, |i| (i + 1) % mine.len().max(1));
-                mine.get(next).map(|w| w.id)
-            };
-            if !target.is_some_and(|id| h.send(DenCommand::Focus(id))) && !cmd.is_empty() {
+            if !focus_next(&h, app_id) && !cmd.is_empty() {
                 run(cmd);
                 bounce(&tile, if app_id.is_empty() { 1 } else { 10 });
             }
         });
+        if !app_id.is_empty() {
+            icons.borrow_mut().push((app_id.to_string(), b.clone().upcast()));
+        }
         let (slot, dot) = dock_slot(&b);
         let tile = b.clone();
         hub.on_change(move |state| {
@@ -544,6 +542,45 @@ fn dock(app: &gtk::Application, hub: &Rc<Hub>, apps: &Rc<apps::Apps>) {
         });
         row.append(&slot);
     }
+    // Running apps that are not pinned, as on macOS: between the pinned apps and the separator.
+    let running = hbox(4, "");
+    row.append(&running);
+    let (h, t, ic) = (hub.clone(), tiles.clone(), icons.clone());
+    let shown: Rc<RefCell<Vec<(String, gtk::Box, gtk::Widget)>>> = Rc::default();
+    hub.on_change(move |state| {
+        let wanted = unpinned(state);
+        shown.borrow_mut().retain(|(id, slot, tile)| {
+            let keep = wanted.contains(id);
+            if !keep {
+                running.remove(slot);
+                t.borrow_mut().retain(|(w, _)| w != tile);
+                ic.borrow_mut().retain(|(_, w)| w != tile);
+            }
+            keep
+        });
+        for id in wanted {
+            if shown.borrow().iter().any(|(s, ..)| *s == id) {
+                continue;
+            }
+            let info = desktop_entry(&id);
+            let name = info.as_ref().map_or_else(|| den_ipc::app_name(&id), |i| i.name().to_string());
+            let img = info.as_ref().and_then(|i| i.icon()).map_or_else(|| gtk::Image::from_icon_name("application-x-executable"), |g| gtk::Image::from_gicon(&g));
+            img.set_pixel_size(50);
+            let b = button(&img, &name, "tile");
+            b.add_css_class("tile-place");
+            b.set_tooltip_text(Some(&name));
+            let (h, app) = (h.clone(), id.clone());
+            b.connect_clicked(move |_| {
+                focus_next(&h, &app);
+            });
+            let (slot, dot) = dock_slot(&b);
+            dot.add_css_class("running");
+            running.append(&slot);
+            t.borrow_mut().push((b.clone().upcast(), Some((img, 50))));
+            ic.borrow_mut().push((id.clone(), b.clone().upcast()));
+            shown.borrow_mut().push((id, slot, b.upcast()));
+        }
+    });
     let sep = hbox(0, "dock-sep");
     sep.set_valign(Align::Start);
     row.append(&sep);
@@ -563,11 +600,27 @@ fn dock(app: &gtk::Application, hub: &Rc<Hub>, apps: &Rc<apps::Apps>) {
     column.set_size_request(-1, DOCK_H);
     column.append(&row);
     win.set_child(Some(&column));
-    let r = row.clone();
+    let (r, hub) = (row.clone(), hub.clone());
     win.connect_realize(move |win| {
         let (w, r, last) = (win.clone(), r.clone(), Cell::new([0; 4]));
+        let (icons, sent, h) = (icons.clone(), RefCell::new(Vec::new()), hub.clone());
         if let Some(clock) = win.frame_clock() {
-            clock.connect_after_paint(move |_| clip_input(&w, &r, &last));
+            clock.connect_after_paint(move |_| {
+                clip_input(&w, &r, &last);
+                // At rest only: while magnified the tiles move with every pointer step.
+                if r.state_flags().contains(gtk::StateFlags::PRELIGHT) {
+                    return;
+                }
+                let mid = w.width() / 2;
+                let now: Vec<(String, i32)> = icons
+                    .borrow()
+                    .iter()
+                    .filter_map(|(id, t)| Some((id.clone(), t.compute_bounds(&w)?.center().x() as i32 - mid)))
+                    .collect();
+                if *sent.borrow() != now && h.send(DenCommand::DockIcons(now.clone())) {
+                    *sent.borrow_mut() = now;
+                }
+            });
         }
     });
     // Windows stop above the dock at rest (magnified tiles may overlap them) with a small gap; Den adds the margin.
@@ -636,6 +689,42 @@ fn magnify(row: &gtk::Box, tiles: Rc<RefCell<Vec<(gtk::Widget, Option<(gtk::Imag
         }
     });
     row.add_controller(motion);
+}
+
+/// Brings an app's next window forward (cycling through them); false when it has none.
+fn focus_next(hub: &Hub, app_id: &str) -> bool {
+    let target = {
+        let state = hub.state.borrow();
+        let mine: Vec<_> = state.windows.iter().filter(|w| !app_id.is_empty() && w.app_id == app_id).collect();
+        let next = mine.iter().position(|w| w.focused).map_or(0, |i| (i + 1) % mine.len().max(1));
+        mine.get(next).map(|w| w.id)
+    };
+    target.is_some_and(|id| hub.send(DenCommand::Focus(id)))
+}
+
+/// App ids with windows open that have no pinned tile, in the order they opened.
+fn unpinned(state: &State) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    for w in &state.windows {
+        let pinned = DOCK_APPS.iter().any(|a| a.7 == w.app_id);
+        if !w.app_id.is_empty() && !pinned && !ids.contains(&w.app_id) {
+            ids.push(w.app_id.clone());
+        }
+    }
+    ids
+}
+
+/// The desktop entry for a window's app_id: by file name, or by StartupWMClass (X11 apps, JetBrains).
+fn desktop_entry(app_id: &str) -> Option<gio::AppInfo> {
+    let same = |s: &str| s.eq_ignore_ascii_case(app_id);
+    let wm_class = |id: &str| {
+        let file = glib::KeyFile::new();
+        file.load_from_data_dirs(format!("applications/{id}"), glib::KeyFileFlags::NONE).ok()?;
+        file.string("Desktop Entry", "StartupWMClass").ok()
+    };
+    let all = gio::AppInfo::all();
+    let id = |a: &gio::AppInfo| a.id().map(|i| i.to_string()).unwrap_or_default();
+    all.iter().find(|a| same(id(a).trim_end_matches(".desktop"))).or_else(|| all.iter().find(|a| wm_class(&id(a)).is_some_and(|c| same(&c)))).cloned()
 }
 
 /// A tile with the running-app dot under it; returns the slot and the dot.
@@ -907,6 +996,13 @@ fn parse_wpctl(s: &str) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn running_apps_without_a_pin_once_each_in_order() {
+        let w = |app: &str| den_ipc::WindowInfo { id: 0, app_id: app.into(), title: String::new(), workspace: 0, focused: false, minimized: false };
+        let state = State { windows: vec![w("kitty"), w("jetbrains-rustrover"), w(""), w("firefox"), w("jetbrains-rustrover")], ..Default::default() };
+        assert_eq!(unpinned(&state), ["jetbrains-rustrover", "firefox"], "kitty is pinned, blank ids skipped");
+    }
 
     #[test]
     fn parses_tool_output() {

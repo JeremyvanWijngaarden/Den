@@ -37,24 +37,8 @@ mkdir -p "$log"
 # Then the login items: the vault opens with the login password (pam_kwallet or pam_gnome_keyring
 # started it; systemd's autostart skips both), then /etc/xdg/autostart and ~/.config/autostart.
 # The shell is restarted when it crashes, for as long as Den ($PPID of that shell) runs.
-# X11 apps get XWayland through xwayland-satellite, on the first free display; it starts Xwayland on
-# first use and quits with Den. shortcut: programs Den itself starts (key bindings) get no DISPLAY,
-# only the shell's and the session's do; pass it into the compositor when one of those needs X11.
-/usr/local/bin/den-compositor -c 'if command -v xwayland-satellite >/dev/null; then
-        n=0; while [ -e /tmp/.X11-unix/X$n ] || [ -e /tmp/.X$n-lock ]; do n=$((n+1)); done
-        export DISPLAY=:$n
-        xwayland-satellite $DISPLAY &
-        for _ in 1 2 3 4 5 6 7 8 9 10; do [ -e /tmp/.X11-unix/X$n ] && break; sleep 0.1; done
-        # X11 has no per-screen scale: apps draw 1x and look half size at 200%. Xft.dpi makes Java
-        # (JetBrains), Chromium/Electron and Qt draw at the largest saved scale instead.
-        # shortcut: one scale for all screens, read at login; per-screen needs Xwayland rootful scaling.
-        s=$(awk -F= "{gsub(/ /,\"\",\$2); if (\$2+0 > m) m = \$2+0} END {print (m ? m : 1)}" "${XDG_CONFIG_HOME:-$HOME/.config}/den/display.conf" 2>/dev/null)
-        echo "Xft.dpi: $(awk "BEGIN {print int(96 * ${s:-1})}")" | xrdb -merge
-        # Java (JetBrains) ignores Xft.dpi without an XSETTINGS daemon but reads GDK_SCALE (whole
-        # numbers only), as does GTK on X11; GTK on Wayland, Qt and Electron ignore it.
-        export GDK_SCALE=$(awk "BEGIN {print int(${s:-1} + 0.5)}")
-    fi
-    dbus-update-activation-environment --systemd WAYLAND_DISPLAY DISPLAY GDK_SCALE XDG_CURRENT_DESKTOP=Den QT_QPA_PLATFORMTHEME DEN_SOCKET
+# X11 apps: Den runs Xwayland itself and gives the session DISPLAY (see xwayland.rs).
+/usr/local/bin/den-compositor -c 'dbus-update-activation-environment --systemd WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP=Den QT_QPA_PLATFORMTHEME DEN_SOCKET
     systemctl --user stop "xdg-desktop-portal*.service" "*xdg-desktop-portal-kde.service"
     [ -n "$PAM_KWALLET5_LOGIN" ] && [ -x /usr/lib/pam_kwallet_init ] && /usr/lib/pam_kwallet_init
     case $XDG_CURRENT_DESKTOP in *:GNOME) gnome-keyring-daemon --start --components=secrets >/dev/null ;; esac

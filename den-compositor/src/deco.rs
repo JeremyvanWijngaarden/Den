@@ -82,7 +82,11 @@ pub fn take_restore(window: &Window) -> Option<Point<i32, Logical>> {
 
 /// Clients that agreed to server-side decorations get a Den title bar; others (GTK) draw their own.
 pub fn is_ssd(window: &Window) -> bool {
-    window.toplevel().is_some_and(|t| t.current_state().decoration_mode == Some(Mode::ServerSide))
+    match window.x11_surface() {
+        // X11: unless the app turned decorations off (Motif hints), as JetBrains IDEs do.
+        Some(x) => !x.is_decorated() && !x.is_override_redirect(),
+        None => window.toplevel().is_some_and(|t| t.current_state().decoration_mode == Some(Mode::ServerSide)),
+    }
 }
 
 /// Title bar rectangle above a window whose content origin is `loc`.

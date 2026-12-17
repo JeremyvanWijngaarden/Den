@@ -1,5 +1,6 @@
 //! Winit backend (Den runs nested in a window for now) and frame assembly.
 
+use smithay::wayland::seat::WaylandFocus;
 use std::time::Duration;
 
 use smithay::{
@@ -174,6 +175,9 @@ pub fn post_render(state: &mut Den, output: &Output) {
     if let CursorImageStatus::Surface(surface) = &state.cursor_status {
         send_frames_surface_tree(surface, output, time, Some(Duration::ZERO), |_, _| Some(output.clone()));
     }
+    for surface in state.x_overlays.iter().filter_map(|x| x.wl_surface()) {
+        send_frames_surface_tree(&surface, output, time, Some(Duration::ZERO), |_, _| Some(output.clone()));
+    }
     for layer in layer_map_for_output(&output).layers() {
         layer.with_surfaces(|s, d| crate::display::send_scale(s, d, output));
         layer.send_frame(&output, time, Some(Duration::ZERO), |_, _| Some(output.clone()));
@@ -207,6 +211,11 @@ pub fn frame_elements(state: &Den, renderer: &mut GlesRenderer, ui: &Ui, output:
     let origin = screen.loc;
     // Before `map` below: dock_centre locks the same layer map, and its lock is not re-entrant.
     let dock = state.dock_centre() - origin.to_f64();
+    // A window grows from and shrinks into its own app's icon when the dock has one.
+    let icon = |w: &Window| {
+        let x = crate::windows::toplevel_info(w).and_then(|(app, _)| state.dock_icons.get(&app).copied()).unwrap_or(0);
+        dock + Point::from((x as f64, 0.0))
+    };
     let map = layer_map_for_output(output);
     let push_layers = |out: &mut Vec<DenElement>, renderer: &mut GlesRenderer, layers: [Layer; 2]| {
         for layer in layers.into_iter().flat_map(|l| map.layers_on(l).rev()) {
@@ -250,6 +259,14 @@ pub fn frame_elements(state: &Den, renderer: &mut GlesRenderer, ui: &Ui, output:
     let above = std::mem::take(&mut out);
     push(&mut out, bar);
 
+    // X11 menus and tooltips, above every window, where X put them.
+    for x in state.x_overlays() {
+        let Some(surface) = x.wl_surface() else { continue };
+        let at = (x.geometry().loc - origin).to_physical_precise_round(scale);
+        let elems: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
+            smithay::backend::renderer::element::surface::render_elements_from_surface_tree(renderer, &surface, at, scale, 1.0, Kind::Unspecified);
+        out.extend(elems.into_iter().map(DenElement::Surface));
+    }
     let focused = state.seat.get_keyboard().and_then(|k| k.current_focus());
     let slide_x = state.slide.as_ref().map_or(0.0, |s| s.offset());
     for window in state.space.elements().rev() {
@@ -257,7 +274,7 @@ pub fn frame_elements(state: &Den, renderer: &mut GlesRenderer, ui: &Ui, output:
         // Drawn relative to this screen, sliding in during a workspace switch.
         let loc = loc - origin + Point::from((slide_x.round() as i32, 0));
         let active = is_focused(window, focused.as_ref());
-        out.extend(window_elements(renderer, ui, window, loc, scale, active, state.anim_for(window), dock));
+        out.extend(window_elements(renderer, ui, window, loc, scale, active, state.anim_for(window), icon(window)));
     }
     if let Some(slide) = &state.slide {
         let dx = (slide_x - slide.dir * slide.width).round() as i32;
@@ -317,5 +334,5 @@ fn window_elements(
 }
 
 fn is_focused(window: &Window, focused: Option<&smithay::reexports::wayland_server::protocol::wl_surface::WlSurface>) -> bool {
-    window.toplevel().is_some_and(|t| Some(t.wl_surface()) == focused)
+    window.wl_surface().is_some_and(|s| Some(&*s) == focused)
 }

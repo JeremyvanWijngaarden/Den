@@ -73,6 +73,9 @@ pub enum Command {
     /// Save a screenshot and copy it: of x, y, w, h (logical pixels) on the screen showing the shell's
     /// selection overlay, or of the whole screen under the pointer.
     Screenshot(Option<[i32; 4]>),
+    /// Where each app's dock icon is: app_id and its x from the dock's centre (logical pixels), so a
+    /// window opens from and minimises into its own icon.
+    DockIcons(Vec<(String, i32)>),
 }
 
 /// Friendly names for apps Den knows by their Wayland app_id; shown in the bar, overview and Alt+Tab.

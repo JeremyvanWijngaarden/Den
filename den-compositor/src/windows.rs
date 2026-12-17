@@ -43,10 +43,22 @@ struct Placed;
 
 /// (app_id, title) of a window.
 pub fn toplevel_info(window: &Window) -> Option<(String, String)> {
+    if let Some(x) = window.x11_surface() {
+        return Some((x.class(), x.title()));
+    }
     with_states(window.toplevel()?.wl_surface(), |s| {
         let data = s.data_map.get::<XdgToplevelSurfaceData>()?.lock().ok()?;
         Some((data.app_id.clone().unwrap_or_default(), data.title.clone().unwrap_or_default()))
     })
+}
+
+/// Asks a window (Wayland or X11) to close.
+pub fn close(window: &Window) {
+    if let Some(t) = window.toplevel() {
+        t.send_close();
+    } else if let Some(x) = window.x11_surface() {
+        let _ = x.close();
+    }
 }
 
 /// New size for a resize that started at `start` and has moved by `delta`.
@@ -196,12 +208,15 @@ impl Den {
     }
 
     pub fn start_resize(&mut self, window: &Window, edges: ResizeEdge, pos: Point<f64, Logical>) {
-        let Some(toplevel) = window.toplevel() else { return };
-        if toplevel.current_state().states.contains(xdg_toplevel::State::Maximized) {
+        if let Some(toplevel) = window.toplevel() {
+            if toplevel.current_state().states.contains(xdg_toplevel::State::Maximized) {
+                return;
+            }
+            toplevel.with_pending_state(|s| s.states.set(xdg_toplevel::State::Resizing));
+            toplevel.send_pending_configure();
+        } else if window.x11_surface().is_none_or(|x| x.is_maximized()) {
             return;
         }
-        toplevel.with_pending_state(|s| s.states.set(xdg_toplevel::State::Resizing));
-        toplevel.send_pending_configure();
         self.resizing = Some(Resize {
             window: window.clone(),
             edges: u32::from(edges),
@@ -218,6 +233,8 @@ impl Den {
         if let Some(toplevel) = r.window.toplevel() {
             toplevel.with_pending_state(|s| s.size = Some(size));
             toplevel.send_pending_configure();
+        } else if let Some(x) = r.window.x11_surface() {
+            let _ = x.configure(smithay::utils::Rectangle::new(x.geometry().loc, size));
         }
     }
 

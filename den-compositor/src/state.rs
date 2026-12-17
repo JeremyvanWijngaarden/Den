@@ -1,6 +1,8 @@
 //! Compositor state and the Wayland protocol handlers.
 
+use smithay::wayland::seat::WaylandFocus;
 use std::{
+    collections::HashMap,
     ffi::OsString,
     sync::{
         atomic::{AtomicU32, Ordering},
@@ -92,6 +94,14 @@ pub struct Den {
     /// A screenshot waiting for its screen's next frame; `capturing` while it is drawn.
     pub shot: Option<crate::shot::Shot>,
     pub capturing: bool,
+    /// From the shell: app_id -> x of its dock icon from the dock's centre.
+    pub dock_icons: HashMap<String, i32>,
+    /// Den's Xwayland: its window manager, display number, and X menus/tooltips on top (see xwayland.rs).
+    pub xwm: Option<smithay::xwayland::X11Wm>,
+    pub xdisplay: Option<u32>,
+    pub xwayland_shell_state: smithay::wayland::xwayland_shell::XWaylandShellState,
+    pub x_overlays: Vec<smithay::xwayland::X11Surface>,
+    pub loop_handle: smithay::reexports::calloop::LoopHandle<'static, Den>,
     pub shot_done: Option<smithay::reexports::calloop::channel::Sender<std::sync::Arc<Vec<u8>>>>,
     /// Something may look different: the DRM backend draws on the next loop pass (see `wake`).
     pub dirty: bool,
@@ -119,7 +129,7 @@ pub struct Den {
 }
 
 impl Den {
-    pub fn new(event_loop: &mut EventLoop<Self>, display: Display<Self>) -> Self {
+    pub fn new(event_loop: &mut EventLoop<'static, Self>, display: Display<Self>) -> Self {
         let dh = display.handle();
         let mut seat_state = SeatState::new();
         let mut seat: Seat<Self> = seat_state.new_wl_seat(&dh, "seat0");
@@ -177,6 +187,12 @@ impl Den {
             zoom: Default::default(),
             shot: None,
             capturing: false,
+            dock_icons: HashMap::new(),
+            xwm: None,
+            xdisplay: None,
+            xwayland_shell_state: smithay::wayland::xwayland_shell::XWaylandShellState::new::<Self>(&dh),
+            x_overlays: Vec::new(),
+            loop_handle: event_loop.handle(),
             shot_done: None,
             dirty: false,
             wake: None,
@@ -232,7 +248,7 @@ impl Den {
 
     /// The window (on any workspace) whose toplevel is `surface`.
     pub fn window_for(&self, surface: &WlSurface) -> Option<Window> {
-        let is = |w: &Window| w.toplevel().is_some_and(|t| t.wl_surface() == surface);
+        let is = |w: &Window| w.wl_surface().is_some_and(|s| *s == *surface);
         self.space.elements().find(|w| is(w)).or_else(|| self.hidden.iter().map(|h| &h.window).find(|w| is(w))).cloned()
     }
 
@@ -240,6 +256,9 @@ impl Den {
     pub fn spawn(&self, cmd: &str) {
         let mut command = std::process::Command::new("sh");
         command.arg("-c").arg(cmd).env("WAYLAND_DISPLAY", &self.socket_name);
+        if let Some(n) = self.xdisplay {
+            command.env("DISPLAY", format!(":{n}"));
+        }
         // Den's own programs (den-shell, den-settings) sit next to the compositor, installed or not.
         if let Some(dir) = std::env::current_exe().ok().and_then(|p| Some(p.parent()?.to_owned())) {
             let path = std::env::var_os("PATH").unwrap_or_default();
@@ -266,6 +285,7 @@ impl Den {
             den_ipc::Command::Quit => self.loop_signal.stop(),
             den_ipc::Command::Overview => self.toggle_overview(),
             den_ipc::Command::SetReduceMotion(on) => self.set_reduce_motion(on),
+            den_ipc::Command::DockIcons(icons) => self.dock_icons = icons.into_iter().collect(),
             den_ipc::Command::Ctrl(key) => self.press_ctrl(key),
             cmd @ (den_ipc::Command::Minimize | den_ipc::Command::Maximize | den_ipc::Command::Close | den_ipc::Command::MoveTo(_)) => {
                 let Some(w) = self.target_window() else { return };
@@ -293,7 +313,7 @@ impl Den {
 
     /// Puts a PNG on the clipboard, offered by Den itself.
     pub fn offer_png(&mut self, png: std::sync::Arc<Vec<u8>>) {
-        smithay::wayland::selection::data_device::set_data_device_selection(&self.display_handle, &self.seat, vec!["image/png".into()], png);
+        smithay::wayland::selection::data_device::set_data_device_selection(&self.display_handle, &self.seat, vec!["image/png".into()], Selection::Png(png));
     }
 
     /// Topmost surface under `pos`: overlay/top layers, then windows, then bottom/background layers.
@@ -313,6 +333,13 @@ impl Den {
         };
         layer_hit(Layer::Overlay)
             .or_else(|| layer_hit(Layer::Top))
+            .or_else(|| {
+                self.x_overlays().find_map(|x| {
+                    let geo = x.geometry();
+                    let s = x.wl_surface()?;
+                    geo.to_f64().contains(pos).then(|| (s, geo.loc.to_f64()))
+                })
+            })
             .or_else(|| {
                 let (w, loc) = self.space.element_under(pos)?;
                 w.surface_under(pos - loc.to_f64(), WindowSurfaceType::ALL).map(|(s, p)| (s, (p + loc).to_f64()))
@@ -339,14 +366,36 @@ impl Den {
         }
         for w in self.space.elements() {
             w.set_activated(Some(w) == window);
-            w.toplevel().expect("wayland window").send_pending_configure();
+            if let Some(t) = w.toplevel() {
+                t.send_pending_configure();
+            }
         }
-        let surface = window.and_then(|w| w.toplevel()).map(|t| t.wl_surface().clone());
+        let surface = window.and_then(|w| w.wl_surface()).map(|s| s.into_owned());
         let keyboard = self.seat.get_keyboard().expect("keyboard");
         keyboard.set_focus(self, surface, serial);
+        if let Some(x) = window.and_then(|w| w.x11_surface()).cloned() {
+            self.focus_x11(&x);
+        }
     }
 
     pub fn toggle_maximize(&mut self, window: &Window) {
+        if let Some(x) = window.x11_surface() {
+            let zone = self.zone(&self.output_for_window(window));
+            let bar = if deco::is_ssd(window) { TITLE_H } else { 0 };
+            let geo = if x.is_maximized() {
+                let loc = deco::take_restore(window).unwrap_or(zone.loc);
+                let size = with_restore_size(window).unwrap_or(x.geometry().size);
+                Rectangle::new(loc, size)
+            } else {
+                deco::set_restore(window, self.space.element_location(window).unwrap_or_default());
+                set_restore_size(window, x.geometry().size);
+                Rectangle::new((zone.loc.x, zone.loc.y + bar).into(), (zone.size.w, zone.size.h - bar).into())
+            };
+            let _ = x.set_maximized(!x.is_maximized());
+            let _ = x.configure(geo);
+            self.space.map_element(window.clone(), geo.loc, true);
+            return;
+        }
         let toplevel = window.toplevel().expect("wayland window").clone();
         let zone = self.zone(&self.output_for_window(window));
         let maximized = toplevel.current_state().states.contains(xdg_toplevel::State::Maximized);
@@ -409,6 +458,9 @@ impl CompositorHandler for Den {
     }
 
     fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
+        if let Some(x) = client.get_data::<smithay::xwayland::XWaylandClientData>() {
+            return &x.compositor_state;
+        }
         &client.get_data::<ClientState>().expect("client state").compositor_state
     }
 
@@ -430,10 +482,10 @@ impl CompositorHandler for Den {
         // Initial configures for new toplevels and popups.
         if let Some(window) = self.window_for(surface) {
             let sent = with_states(surface, |s| {
-                s.data_map.get::<XdgToplevelSurfaceData>().expect("toplevel data").lock().unwrap().initial_configure_sent
+                s.data_map.get::<XdgToplevelSurfaceData>().is_none_or(|d| d.lock().unwrap().initial_configure_sent)
             });
-            if !sent {
-                window.toplevel().expect("wayland window").send_configure();
+            if let Some(t) = window.toplevel().filter(|_| !sent) {
+                t.send_configure();
             }
         }
         self.popups.commit(surface);
@@ -537,15 +589,25 @@ impl XdgShellHandler for Den {
         }
     }
 
+    // Set and unset, not toggle: XWayland apps repeat a request for the state they are already in.
     fn maximize_request(&mut self, surface: ToplevelSurface) {
-        if let Some(window) = self.window_for(surface.wl_surface()) {
-            self.toggle_maximize(&window);
+        let maximized = surface.current_state().states.contains(xdg_toplevel::State::Maximized);
+        match self.window_for(surface.wl_surface()) {
+            Some(window) if !maximized => self.toggle_maximize(&window),
+            // Still answer, as the protocol asks, so the app's button doesn't wait for one.
+            _ => {
+                surface.send_configure();
+            }
         }
     }
 
     fn unmaximize_request(&mut self, surface: ToplevelSurface) {
-        if let Some(window) = self.window_for(surface.wl_surface()) {
-            self.toggle_maximize(&window);
+        let maximized = surface.current_state().states.contains(xdg_toplevel::State::Maximized);
+        match self.window_for(surface.wl_surface()) {
+            Some(window) if maximized => self.toggle_maximize(&window),
+            _ => {
+                surface.send_configure();
+            }
         }
     }
 
@@ -638,24 +700,50 @@ impl SeatHandler for Den {
     }
 }
 
+/// What Den itself offers on the clipboard: a screenshot, or what an X11 app copied.
+#[derive(Clone)]
+pub enum Selection {
+    Png(std::sync::Arc<Vec<u8>>),
+    X11,
+}
+
 impl SelectionHandler for Den {
-    /// Den only offers screenshots itself (see `offer_png`).
-    type SelectionUserData = std::sync::Arc<Vec<u8>>;
+    type SelectionUserData = Selection;
+
+    /// A Wayland app copied: X11 apps can paste it too.
+    fn new_selection(&mut self, target: smithay::wayland::selection::SelectionTarget, source: Option<smithay::wayland::selection::SelectionSource>, _: Seat<Self>) {
+        if let Some(wm) = self.xwm.as_mut() {
+            if let Err(e) = wm.new_selection(target, source.map(|s| s.mime_types())) {
+                tracing::debug!("clipboard not passed to X: {e}");
+            }
+        }
+    }
 
     fn send_selection(
         &mut self,
-        _: smithay::wayland::selection::SelectionTarget,
+        target: smithay::wayland::selection::SelectionTarget,
         mime_type: String,
         fd: std::os::fd::OwnedFd,
         _: Seat<Self>,
-        png: &Self::SelectionUserData,
+        data: &Self::SelectionUserData,
     ) {
-        if mime_type == "image/png" {
-            let png = png.clone();
-            std::thread::spawn(move || {
-                use std::io::Write;
-                let _ = std::fs::File::from(fd).write_all(&png);
-            });
+        match data {
+            Selection::Png(png) if mime_type == "image/png" => {
+                let png = png.clone();
+                std::thread::spawn(move || {
+                    use std::io::Write;
+                    let _ = std::fs::File::from(fd).write_all(&png);
+                });
+            }
+            Selection::Png(_) => {}
+            Selection::X11 => {
+                let handle = self.loop_handle.clone();
+                if let Some(wm) = self.xwm.as_mut() {
+                    if let Err(e) = wm.send_selection(target, mime_type, fd, handle) {
+                        tracing::debug!("X clipboard not read: {e}");
+                    }
+                }
+            }
         }
     }
 }
@@ -683,3 +771,15 @@ delegate_cursor_shape!(Den);
 impl smithay::wayland::fractional_scale::FractionalScaleHandler for Den {}
 smithay::delegate_fractional_scale!(Den);
 smithay::delegate_viewporter!(Den);
+
+/// The size an X11 window had before it was maximised (Wayland apps remember their own).
+struct RestoreSize(std::cell::Cell<Option<smithay::utils::Size<i32, Logical>>>);
+
+fn set_restore_size(window: &Window, size: smithay::utils::Size<i32, Logical>) {
+    window.user_data().insert_if_missing(|| RestoreSize(Default::default()));
+    window.user_data().get::<RestoreSize>().expect("inserted").0.set(Some(size));
+}
+
+fn with_restore_size(window: &Window) -> Option<smithay::utils::Size<i32, Logical>> {
+    window.user_data().get::<RestoreSize>().and_then(|r| r.0.take())
+}

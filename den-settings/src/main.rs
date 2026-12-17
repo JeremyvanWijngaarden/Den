@@ -9,6 +9,8 @@ use std::rc::Rc;
 
 use den_ipc::{Command as DenCommand, ScreenInfo, State};
 
+mod net;
+
 /// Accent swatches: (name, colour). The first is Den's own.
 const ACCENTS: [(&str, &str); 6] = [
     ("Den", "#6fbf9a"),
@@ -180,35 +182,14 @@ fn output(cmd: &str, args: &[&str]) -> Option<String> {
     o.status.success().then(|| String::from_utf8_lossy(&o.stdout).into_owned())
 }
 
-// shortcut: Wifi, Bluetooth, sound and the other pages show the design's sample data and their controls change nothing yet; hook each page to its backend (nmcli, bluetoothctl, wpctl, …) as it gets built.
+// shortcut: sound and the other pages without a backend show the design's sample data and their controls change nothing yet; hook each to its backend (wpctl, …) as it gets built.
 fn pages(sys: &Sys) -> Vec<(&'static str, Option<Hero>, Vec<Section>)> {
     let leak = |s: String| -> &'static str { s.leak() };
     vec![
-        ("Wifi", Some((ic::WIFI, "#2f78b5", "Wifi", "Verbonden met Thuis")), vec![
-            (None, vec![t("Wifi", true)]),
-            (Some("Bekende netwerken"), vec![st("Thuis", "Verbonden", true).sub("Beveiligd · 5 GHz").icon(ic::WIFI, "#2f78b5"), v("Telefoon-hotspot", "").icon(ic::PHONE, "#5b6461")]),
-            (Some("Andere netwerken"), vec![v("[Netwerk 1]", "").icon(ic::WIFI, "#5b6461"), v("[Netwerk 2]", "").icon(ic::WIFI, "#5b6461"), b("Ander netwerk…")]),
-            (None, vec![t("Vragen om nieuwe netwerken te verbinden", false), v("Geavanceerd", "")]),
-        ]),
-        ("Bluetooth", Some((ic::BT, "#2f78b5", "Bluetooth", leak(format!("Zichtbaar als “{}”", sys.host)))), vec![
-            (None, vec![t("Bluetooth", true)]),
-            (Some("Mijn apparaten"), vec![
-                st("Koptelefoon", "Verbonden", true).sub("Batterij 80%").icon(ic::HEAD, "#5b6461"),
-                st("Toetsenbord", "Verbonden", true).icon(ic::KBD, "#5b6461"),
-                st("Muis", "Niet verbonden", false).icon(ic::MOUSE, "#5b6461"),
-            ]),
-            (Some("Apparaten in de buurt"), vec![st("Zoeken naar apparaten…", "", false)]),
-            (None, vec![t("Bluetooth-pictogram in bovenbalk", true)]),
-        ]),
-        ("Netwerk", Some((ic::GLOBE, "#2f78b5", "Netwerk", "Je bent verbonden met internet")), vec![
-            (None, vec![
-                st("Ethernet", "Verbonden", true).sub("1 Gbit/s").icon(ic::ETH, "#2f78b5"),
-                st("Wifi", "Verbonden", true).icon(ic::WIFI, "#2f78b5"),
-                st("VPN", "Niet verbonden", false).icon(ic::VPN, "#5b6461"),
-            ]),
-            (Some("Beveiliging"), vec![t("Firewall", true).sub("Blokkeert inkomende verbindingen"), v("Proxy", "Uit")]),
-            (None, vec![v("DNS", "Automatisch"), v("Hostnaam", sys.host), b("VPN-verbinding toevoegen…")]),
-        ]),
+        // Live pages, built in net.rs.
+        ("Wifi", None, vec![]),
+        ("Bluetooth", None, vec![]),
+        ("Netwerk", None, vec![]),
         ("Meldingen", Some((ic::BELL, "#c8423b", "Meldingen", "Kies hoe en wanneer apps je iets laten weten")), vec![
             (None, vec![p("Voorbeelden tonen", "Na ontgrendelen"), t("Meldingen op vergrendelscherm", true), t("Meldingen bij scherm delen", false)]),
             (Some("Apps"), vec![
@@ -566,8 +547,11 @@ fn settings_window(app: &gtk::Application) -> gtk::ApplicationWindow {
     stack.add_named(&appearance(&look, link.clone()), Some("Weergave"));
     for (name, hero, sections) in pages(&sys) {
         // Inside Den the screens page is live; elsewhere it shows the design's sample.
-        let page = match &link {
-            Some(link) if name == "Beeldschermen" => displays_page(link.clone()),
+        let page = match (name, &link) {
+            ("Beeldschermen", Some(link)) => displays_page(link.clone()),
+            ("Wifi", _) => net::wifi_page(),
+            ("Bluetooth", _) => net::bluetooth_page(),
+            ("Netwerk", _) => net::network_page(),
             _ => generic(hero, sections),
         };
         stack.add_named(&page, Some(name));
@@ -762,33 +746,41 @@ fn appearance(look: &Rc<Look>, link: Option<Rc<Link>>) -> gtk::ScrolledWindow {
 fn generic(hero: Option<Hero>, sections: Vec<Section>) -> gtk::ScrolledWindow {
     let page = vbox(16, "content");
     if let Some((d, fill, title, sub)) = hero {
-        let h = hbox(14, "card");
-        h.add_css_class("hero");
-        h.append(&tile(d, fill, 44, 24, 11, 2.0));
-        let text = vbox(0, "");
-        text.set_valign(Align::Center);
-        text.append(&label(title, "hero-title"));
-        text.append(&label(sub, "muted-12"));
-        h.append(&text);
-        page.append(&h);
+        page.append(&hero_card(d, fill, title, sub));
     }
     for (title, rows) in sections {
-        let sec = vbox(0, "");
-        if let Some(t) = title {
-            sec.append(&label(t, "section-head"));
-        }
-        let card = vbox(0, "card");
-        for (i, r) in rows.into_iter().enumerate() {
-            let w = setting_row(r);
-            if i > 0 {
-                w.add_css_class("divided");
-            }
-            card.append(&w);
-        }
-        sec.append(&card);
-        page.append(&sec);
+        page.append(&section(title, rows.into_iter().map(setting_row).collect()));
     }
     scrolled(&page)
+}
+
+fn hero_card(d: &str, fill: &str, title: &str, sub: &str) -> gtk::Box {
+    let h = hbox(14, "card");
+    h.add_css_class("hero");
+    h.append(&tile(d, fill, 44, 24, 11, 2.0));
+    let text = vbox(0, "");
+    text.set_valign(Align::Center);
+    text.append(&label(title, "hero-title"));
+    text.append(&label(sub, "muted-12"));
+    h.append(&text);
+    h
+}
+
+/// An optional grey heading over a card of rows with dividers between them.
+fn section(title: Option<&str>, rows: Vec<gtk::Widget>) -> gtk::Box {
+    let sec = vbox(0, "");
+    if let Some(t) = title {
+        sec.append(&label(t, "section-head"));
+    }
+    let card = vbox(0, "card");
+    for (i, w) in rows.into_iter().enumerate() {
+        if i > 0 {
+            w.add_css_class("divided");
+        }
+        card.append(&w);
+    }
+    sec.append(&card);
+    sec
 }
 
 fn setting_row(r: R) -> gtk::Widget {
@@ -798,52 +790,10 @@ fn setting_row(r: R) -> gtk::Widget {
         Kind::Displays => return displays().upcast(),
         _ => {}
     }
-    let left = hbox(10, "");
-    left.set_hexpand(true);
-    if let Some((d, fill)) = r.icon {
-        left.append(&tile(d, fill, 26, 15, 7, 2.2));
-    }
-    let text = vbox(0, "");
-    text.set_valign(Align::Center);
-    let l = label(r.label, "row-label");
-    l.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    if matches!(r.kind, Kind::Button) {
-        l.add_css_class("accent-fg");
-    }
-    text.append(&l);
-    if let Some(s) = r.sub {
-        text.append(&label(s, "muted-small"));
-    }
-    left.append(&text);
-
-    let line = hbox(16, "setting");
-    if r.sub.is_some() {
-        line.add_css_class("with-sub");
-    }
-    line.append(&left);
     let control: Option<gtk::Widget> = match r.kind {
         Kind::Toggle(on) => Some(switch(r.label, on).upcast()),
-        Kind::Value(value) => {
-            let b = hbox(8, "");
-            if !value.is_empty() {
-                b.append(&label(value, "value"));
-            }
-            b.append(&icon("M9 5l7 7-7 7", "#a2aaa6", 12, 2.6));
-            Some(b.upcast())
-        }
-        Kind::Status(value, ok) => {
-            let b = hbox(8, "");
-            let dot = block(8, 8, "dot");
-            dot.set_valign(Align::Center);
-            if ok {
-                dot.add_css_class("ok");
-            }
-            b.append(&dot);
-            if !value.is_empty() {
-                b.append(&label(value, "status"));
-            }
-            Some(b.upcast())
-        }
+        Kind::Value(value) => Some(chevron(value).upcast()),
+        Kind::Status(value, ok) => Some(status_mark(value, ok).upcast()),
         Kind::Popup(value) => {
             let d = gtk::DropDown::from_strings(&[value]);
             d.update_property(&[gtk::accessible::Property::Label(r.label)]);
@@ -864,15 +814,68 @@ fn setting_row(r: R) -> gtk::Widget {
         }
         Kind::Button | Kind::User | Kind::Wallpapers | Kind::Displays => None,
     };
-    if let Some(c) = control {
-        c.set_valign(Align::Center);
-        line.append(&c);
-    }
+    let line = line(r.label, r.sub, r.icon, matches!(r.kind, Kind::Button), control);
     if matches!(r.kind, Kind::Button) {
         // shortcut: action rows ("Ander netwerk…", "Gebruiker toevoegen…") don't open anything yet.
         return button(&line, r.label, "action-row").upcast();
     }
     line.upcast()
+}
+
+/// One row's line: optional icon tile, label (accent-coloured for action rows) with optional subtitle, control on the right.
+fn line(text: &str, sub: Option<&str>, icon: Option<(&str, &str)>, accent: bool, control: Option<gtk::Widget>) -> gtk::Box {
+    let left = hbox(10, "");
+    left.set_hexpand(true);
+    if let Some((d, fill)) = icon {
+        left.append(&tile(d, fill, 26, 15, 7, 2.2));
+    }
+    let words = vbox(0, "");
+    words.set_valign(Align::Center);
+    let l = label(text, "row-label");
+    l.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    if accent {
+        l.add_css_class("accent-fg");
+    }
+    words.append(&l);
+    if let Some(s) = sub {
+        words.append(&label(s, "muted-small"));
+    }
+    left.append(&words);
+    let line = hbox(16, "setting");
+    if sub.is_some() {
+        line.add_css_class("with-sub");
+    }
+    line.append(&left);
+    if let Some(c) = control {
+        c.set_valign(Align::Center);
+        line.append(&c);
+    }
+    line
+}
+
+/// A value with the "opens more" chevron.
+fn chevron(value: &str) -> gtk::Box {
+    let b = hbox(8, "");
+    if !value.is_empty() {
+        b.append(&label(value, "value"));
+    }
+    b.append(&icon("M9 5l7 7-7 7", "#a2aaa6", 12, 2.6));
+    b
+}
+
+/// A status dot (accent when ok) with its word.
+fn status_mark(value: &str, ok: bool) -> gtk::Box {
+    let b = hbox(8, "");
+    let dot = block(8, 8, "dot");
+    dot.set_valign(Align::Center);
+    if ok {
+        dot.add_css_class("ok");
+    }
+    b.append(&dot);
+    if !value.is_empty() {
+        b.append(&label(value, "status"));
+    }
+    b
 }
 
 fn user_row(name: &str, sub: &str) -> gtk::Box {

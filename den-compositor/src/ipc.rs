@@ -1,5 +1,6 @@
 //! Unix-socket IPC: sends the shell window/workspace state, takes its commands. Format: `den_ipc`.
 
+use smithay::wayland::seat::WaylandFocus;
 use std::{
     io::{ErrorKind, Read, Write},
     os::unix::net::{UnixListener, UnixStream},
@@ -101,7 +102,7 @@ fn snapshot(state: &Den) -> State {
     let focused = state.seat.get_keyboard().and_then(|k| k.current_focus());
     let info = |w: &Window, workspace: usize, minimized: bool| {
         let (app_id, title) = toplevel_info(w)?;
-        let focused = focused.as_ref() == Some(w.toplevel()?.wl_surface());
+        let focused = focused.is_some() && focused == w.wl_surface().map(|s| s.into_owned());
         Some(WindowInfo { id: window_id(w), app_id, title, workspace, focused, minimized })
     };
     let mut windows: Vec<WindowInfo> = state

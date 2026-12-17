@@ -237,11 +237,7 @@ impl Den {
                         self.hide(&a.window, workspace, true);
                     }
                 }
-                Kind::Close => {
-                    if let Some(t) = a.window.toplevel() {
-                        t.send_close();
-                    }
-                }
+                Kind::Close => crate::windows::close(&a.window),
             }
         }
         if self.slide.as_ref().is_some_and(|s| s.timer.done()) {

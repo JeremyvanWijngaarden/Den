@@ -171,11 +171,7 @@ impl Den {
     pub fn overview_press(&mut self, pos: Point<f64, Logical>) {
         let layout = self.overview_layout();
         match self.overview_target(&layout, pos) {
-            Some(Target::Close(w)) => {
-                if let Some(t) = w.toplevel() {
-                    t.send_close();
-                }
-            }
+            Some(Target::Close(w)) => crate::windows::close(&w),
             Some(Target::Window(w, rect)) => {
                 if let Some(ov) = &mut self.overview {
                     ov.drag = Some(Drag { id: window_id(&w), start: pos, grab: pos - rect.loc.to_f64() });
