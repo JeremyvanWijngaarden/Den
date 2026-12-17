@@ -44,7 +44,7 @@ use smithay::{
             SelectionHandler,
         },
         shell::{
-            wlr_layer::{Layer, LayerSurface as WlrLayerSurface, LayerSurfaceData, WlrLayerShellHandler, WlrLayerShellState},
+            wlr_layer::{KeyboardInteractivity, Layer, LayerSurface as WlrLayerSurface, LayerSurfaceData, WlrLayerShellHandler, WlrLayerShellState},
             xdg::{
                 decoration::{XdgDecorationHandler, XdgDecorationState},
                 PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState, XdgToplevelSurfaceData,
@@ -88,6 +88,14 @@ pub struct Den {
     pub session: Option<smithay::backend::session::libseat::LibSeatSession>,
     pub anims: Vec<crate::anim::WindowAnim>,
     pub slide: Option<crate::anim::Slide>,
+    pub zoom: crate::anim::Zoom,
+    /// A screenshot waiting for its screen's next frame; `capturing` while it is drawn.
+    pub shot: Option<crate::shot::Shot>,
+    pub capturing: bool,
+    pub shot_done: Option<smithay::reexports::calloop::channel::Sender<std::sync::Arc<Vec<u8>>>>,
+    /// Something may look different: the DRM backend draws on the next loop pass (see `wake`).
+    pub dirty: bool,
+    pub wake: Option<smithay::reexports::calloop::ping::Ping>,
     pub reduce_motion: bool,
     /// Open menus that close when the pointer clicks outside them.
     pub grabbed: Vec<PopupSurface>,
@@ -139,6 +147,7 @@ impl Den {
             .insert_source(Generic::new(display, Interest::READ, Mode::Level), |_, display, state| {
                 // SAFETY: the display is never dropped while the loop runs.
                 unsafe { display.get_mut().dispatch_clients(state).expect("dispatch clients") };
+                state.dirty = true;
                 Ok(PostAction::Continue)
             })
             .expect("display source");
@@ -165,6 +174,12 @@ impl Den {
             session: None,
             anims: Vec::new(),
             slide: None,
+            zoom: Default::default(),
+            shot: None,
+            capturing: false,
+            shot_done: None,
+            dirty: false,
+            wake: None,
             reduce_motion: crate::anim::saved_reduce_motion(),
             grabbed: Vec::new(),
             layout_name: layout.name(),
@@ -242,6 +257,7 @@ impl Den {
     }
 
     pub fn run_command(&mut self, cmd: den_ipc::Command) {
+        self.dirty = true;
         match cmd {
             den_ipc::Command::Lock => self.lock_session(),
             _ if self.is_locked() => {}
@@ -262,7 +278,22 @@ impl Den {
                 }
             }
             den_ipc::Command::SetScale { screen, scale } => self.set_scale(&screen, scale),
+            den_ipc::Command::Screenshot(area) => self.screenshot(area),
         }
+    }
+
+    /// Screenshot of `area` on the screen with the shell's selection overlay, else of the screen under the pointer.
+    pub fn screenshot(&mut self, area: Option<[i32; 4]>) {
+        let pointer = self.seat.get_pointer().expect("pointer").current_location();
+        let overlay = self.space.outputs().find(|o| layer_map_for_output(o).layers().any(|l| l.namespace() == "den-shot")).cloned();
+        let output = overlay.or_else(|| self.space.output_under(pointer).next().cloned()).unwrap_or_else(|| self.output());
+        self.shot = Some(crate::shot::Shot { output, area });
+        self.dirty = true;
+    }
+
+    /// Puts a PNG on the clipboard, offered by Den itself.
+    pub fn offer_png(&mut self, png: std::sync::Arc<Vec<u8>>) {
+        smithay::wayland::selection::data_device::set_data_device_selection(&self.display_handle, &self.seat, vec!["image/png".into()], png);
     }
 
     /// Topmost surface under `pos`: overlay/top layers, then windows, then bottom/background layers.
@@ -424,6 +455,14 @@ impl CompositorHandler for Den {
             if !sent {
                 layer.layer_surface().send_configure();
             }
+            drop(map);
+            // Launcher, power menu: a panel that asks for the keyboard gets it straight away.
+            let exclusive = layer.cached_state().keyboard_interactivity == KeyboardInteractivity::Exclusive
+                && matches!(layer.layer(), Layer::Top | Layer::Overlay);
+            let keyboard = self.seat.get_keyboard().expect("keyboard");
+            if exclusive && !self.is_locked() && keyboard.current_focus().as_ref() != Some(surface) {
+                keyboard.set_focus(self, Some(surface.clone()), SERIAL_COUNTER.next_serial());
+            }
         }
     }
 }
@@ -523,8 +562,21 @@ impl XdgDecorationHandler for Den {
     fn new_decoration(&mut self, toplevel: ToplevelSurface) {
         request_ssd(&toplevel);
     }
-    fn request_mode(&mut self, toplevel: ToplevelSurface, _mode: zxdg_toplevel_decoration_v1::Mode) {
-        request_ssd(&toplevel);
+    /// An app that draws its own title bar (JetBrains IDEs, Chrome without the system bar) asks for
+    /// client side; Den then draws none, so there is never a second bar.
+    fn request_mode(&mut self, toplevel: ToplevelSurface, mode: zxdg_toplevel_decoration_v1::Mode) {
+        toplevel.with_pending_state(|s| s.decoration_mode = Some(mode));
+        // A window maximized before it asked (XWayland apps do) keeps the title bar's room: refit it.
+        let window = self.window_for(toplevel.wl_surface());
+        if let Some(window) = window.filter(|_| toplevel.current_state().states.contains(xdg_toplevel::State::Maximized)) {
+            let zone = self.zone(&self.output_for_window(&window));
+            let bar = if mode == zxdg_toplevel_decoration_v1::Mode::ServerSide { TITLE_H } else { 0 };
+            toplevel.with_pending_state(|s| s.size = Some((zone.size.w, zone.size.h - bar).into()));
+            self.space.map_element(window, (zone.loc.x, zone.loc.y + bar), false);
+        }
+        if toplevel.is_initial_configure_sent() {
+            toplevel.send_pending_configure();
+        }
     }
     fn unset_mode(&mut self, toplevel: ToplevelSurface) {
         request_ssd(&toplevel);
@@ -559,6 +611,11 @@ impl WlrLayerShellHandler for Den {
                 map.unmap_layer(&layer);
             }
         }
+        // A closed panel hands the keyboard back to the topmost window.
+        let keyboard = self.seat.get_keyboard().expect("keyboard");
+        if keyboard.current_focus().is_none_or(|f| !f.is_alive() || &f == surface.wl_surface()) {
+            self.focus_top();
+        }
     }
 }
 
@@ -582,7 +639,25 @@ impl SeatHandler for Den {
 }
 
 impl SelectionHandler for Den {
-    type SelectionUserData = ();
+    /// Den only offers screenshots itself (see `offer_png`).
+    type SelectionUserData = std::sync::Arc<Vec<u8>>;
+
+    fn send_selection(
+        &mut self,
+        _: smithay::wayland::selection::SelectionTarget,
+        mime_type: String,
+        fd: std::os::fd::OwnedFd,
+        _: Seat<Self>,
+        png: &Self::SelectionUserData,
+    ) {
+        if mime_type == "image/png" {
+            let png = png.clone();
+            std::thread::spawn(move || {
+                use std::io::Write;
+                let _ = std::fs::File::from(fd).write_all(&png);
+            });
+        }
+    }
 }
 impl DataDeviceHandler for Den {
     fn data_device_state(&self) -> &DataDeviceState {

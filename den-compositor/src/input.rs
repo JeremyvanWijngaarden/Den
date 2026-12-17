@@ -48,10 +48,25 @@ enum Action {
     CloseOverview,
     Lock,
     Vt(i32),
+    Screenshot,
+}
+
+fn osd_command(sym: u32) -> Option<&'static str> {
+    Some(match sym {
+        keysyms::KEY_XF86AudioRaiseVolume => "den-shell --osd volume-up",
+        keysyms::KEY_XF86AudioLowerVolume => "den-shell --osd volume-down",
+        keysyms::KEY_XF86AudioMute => "den-shell --osd volume-mute",
+        keysyms::KEY_XF86MonBrightnessUp => "den-shell --osd brightness-up",
+        keysyms::KEY_XF86MonBrightnessDown => "den-shell --osd brightness-down",
+        keysyms::KEY_XF86KbdBrightnessUp => "den-shell --osd keyboard-up",
+        keysyms::KEY_XF86KbdBrightnessDown => "den-shell --osd keyboard-down",
+        _ => return None,
+    })
 }
 
 impl Den {
     pub fn process_input_event<I: InputBackend>(&mut self, event: InputEvent<I>) {
+        self.dirty = true;
         match event {
             InputEvent::Keyboard { event } => {
                 let serial = SERIAL_COUNTER.next_serial();
@@ -67,6 +82,11 @@ impl Den {
                     let sym = key.modified_sym().raw();
                     if pressed && (keysyms::KEY_XF86Switch_VT_1..=keysyms::KEY_XF86Switch_VT_12).contains(&sym) {
                         return FilterResult::Intercept(Some(Action::Vt((sym - keysyms::KEY_XF86Switch_VT_1 + 1) as i32)));
+                    }
+                    // Volume and brightness keys work everywhere, also on the lock screen; the shell shows the OSD.
+                    // shortcut: one step per press, no key repeat; repeat in Den if holding a key should keep going.
+                    if let Some(osd) = osd_command(sym) {
+                        return FilterResult::Intercept(pressed.then_some(Action::Spawn(osd)));
                     }
                     if den.is_locked() {
                         return FilterResult::Forward;
@@ -93,6 +113,10 @@ impl Den {
                     }
                     if pressed && den.overview_open() && raw == keysyms::KEY_Escape {
                         return FilterResult::Intercept(Some(Action::CloseOverview));
+                    }
+                    // Print: pick an area in the shell; Shift+Print: the whole screen at once.
+                    if raw == keysyms::KEY_Print {
+                        return FilterResult::Intercept(pressed.then_some(if mods.shift { Action::Screenshot } else { Action::Spawn("den-shell --shot") }));
                     }
                     if !(pressed && mods.logo) {
                         return FilterResult::Forward;
@@ -127,6 +151,7 @@ impl Den {
                     }
                     Some(Action::CloseOverview) => self.toggle_overview(),
                     Some(Action::Spawn(cmd)) => self.spawn(cmd),
+                    Some(Action::Screenshot) => self.screenshot(None),
                     Some(Action::Workspace(n)) => self.switch_workspace(n),
                     Some(Action::MoveTo(n)) => {
                         if let Some(w) = keyboard.current_focus().and_then(|s| self.window_for(&s)) {

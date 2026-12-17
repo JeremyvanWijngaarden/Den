@@ -40,6 +40,34 @@ render_elements! {
     Shader=PixelShaderElement,
     Thumb=RescaleRenderElement<WaylandSurfaceRenderElement<GlesRenderer>>,
     Crop=CropRenderElement<RescaleRenderElement<WaylandSurfaceRenderElement<GlesRenderer>>>,
+    Zoom=RescaleRenderElement<Flat>,
+}
+
+render_elements! {
+    /// DenElement without `Zoom`, so a zoomed desktop can hold any of the others.
+    pub Flat<=GlesRenderer>;
+    Surface=WaylandSurfaceRenderElement<GlesRenderer>,
+    Solid=SolidColorRenderElement,
+    Memory=MemoryRenderBufferRenderElement<GlesRenderer>,
+    Shader=PixelShaderElement,
+    Thumb=RescaleRenderElement<WaylandSurfaceRenderElement<GlesRenderer>>,
+    Crop=CropRenderElement<RescaleRenderElement<WaylandSurfaceRenderElement<GlesRenderer>>>,
+}
+
+/// Scales the desktop elements around the screen's middle.
+fn zoomed(elements: Vec<DenElement>, centre: Point<i32, smithay::utils::Physical>, zoom: f64) -> impl Iterator<Item = DenElement> {
+    elements.into_iter().filter_map(move |e| {
+        let flat = match e {
+            DenElement::Surface(e) => Flat::Surface(e),
+            DenElement::Solid(e) => Flat::Solid(e),
+            DenElement::Memory(e) => Flat::Memory(e),
+            DenElement::Shader(e) => Flat::Shader(e),
+            DenElement::Thumb(e) => Flat::Thumb(e),
+            DenElement::Crop(e) => Flat::Crop(e),
+            _ => return None, // nothing here is zoomed twice
+        };
+        Some(DenElement::Zoom(RescaleRenderElement::from_element(flat, centre, zoom)))
+    })
 }
 
 pub fn init_winit(event_loop: &mut EventLoop<Den>, state: &mut Den) -> Result<(), Box<dyn std::error::Error>> {
@@ -69,6 +97,9 @@ pub fn init_winit(event_loop: &mut EventLoop<Den>, state: &mut Den) -> Result<()
         WinitEvent::Redraw => {
             let size = backend.window_size();
             {
+                if let Some(shot) = state.shot.take() {
+                    crate::shot::take(state, backend.renderer(), &ui, shot);
+                }
                 let (renderer, mut framebuffer) = backend.bind().expect("bind winit framebuffer");
                 let elements = frame_elements(state, renderer, &ui, &output);
                 if let Err(e) = damage_tracker.render_output(renderer, &mut framebuffer, 0, &elements, BACKGROUND) {
@@ -179,6 +210,9 @@ pub fn frame_elements(state: &Den, renderer: &mut GlesRenderer, ui: &Ui, output:
     let map = layer_map_for_output(output);
     let push_layers = |out: &mut Vec<DenElement>, renderer: &mut GlesRenderer, layers: [Layer; 2]| {
         for layer in layers.into_iter().flat_map(|l| map.layers_on(l).rev()) {
+            if state.capturing && layer.namespace() == "den-shot" {
+                continue;
+            }
             let Some(geo) = map.layer_geometry(layer) else { continue };
             let elems: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
                 layer.render_elements(renderer, geo.loc.to_physical_precise_round(scale), scale, 1.0);
@@ -197,7 +231,24 @@ pub fn frame_elements(state: &Den, renderer: &mut GlesRenderer, ui: &Ui, output:
     }
     let mut out = if primary { switcher::elements(state, renderer, ui, screen) } else { Vec::new() };
 
-    push_layers(&mut out, renderer, [Layer::Overlay, Layer::Top]);
+    // Above the desktop: dock and panels (Overlay) and the app launcher, which never zoom.
+    let (launcher, bar): (Vec<_>, Vec<_>) = map.layers_on(Layer::Top).rev().partition(|l| l.namespace() == "den-apps");
+    let mut push = |out: &mut Vec<DenElement>, layers: Vec<&smithay::desktop::LayerSurface>| {
+        for layer in layers {
+            if state.capturing && layer.namespace() == "den-shot" {
+                continue;
+            }
+            let Some(geo) = map.layer_geometry(layer) else { continue };
+            let elems: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
+                layer.render_elements(renderer, geo.loc.to_physical_precise_round(scale), scale, 1.0);
+            out.extend(elems.into_iter().map(DenElement::Surface));
+        }
+    };
+    push(&mut out, map.layers_on(Layer::Overlay).rev().collect());
+    push(&mut out, launcher);
+    let zoom = if state.zoom.output.as_ref() == Some(output) { state.zoom.value() } else { 1.0 };
+    let above = std::mem::take(&mut out);
+    push(&mut out, bar);
 
     let focused = state.seat.get_keyboard().and_then(|k| k.current_focus());
     let slide_x = state.slide.as_ref().map_or(0.0, |s| s.offset());
@@ -216,7 +267,11 @@ pub fn frame_elements(state: &Den, renderer: &mut GlesRenderer, ui: &Ui, output:
     }
 
     push_layers(&mut out, renderer, [Layer::Bottom, Layer::Background]);
-    out
+    if (zoom - 1.0).abs() < 1e-4 {
+        return above.into_iter().chain(out).collect();
+    }
+    let centre = screen.size.to_f64().downscale(2.0).to_point().to_physical(scale).to_i32_round();
+    above.into_iter().chain(zoomed(out, centre, zoom)).collect()
 }
 
 /// One window with its title bar at `loc` (screen-local), or as its animation has it right now.

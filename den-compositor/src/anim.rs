@@ -19,6 +19,39 @@ pub const CLOSE: Curve = Curve(0.4, 0.0, 1.0, 1.0);
 /// Minimise and workspace switch.
 pub const MINI: Curve = Curve(0.55, 0.0, 0.2, 1.0);
 pub const EASE_OUT: Curve = Curve(0.0, 0.0, 0.58, 1.0);
+/// The desktop easing back behind the app launcher.
+pub const SETTLE: Curve = Curve(0.2, 0.8, 0.2, 1.0);
+
+/// The desktop shrinks to this while the app launcher is open (AppLauncher design).
+const LAUNCHER_ZOOM: f64 = 0.97;
+const ZOOM_MS: f64 = 300.0;
+
+/// The desktop's zoom behind the app launcher, easing between 1 and `LAUNCHER_ZOOM`.
+pub struct Zoom {
+    from: f64,
+    to: f64,
+    timer: Timer,
+    /// The screen the launcher is on.
+    pub output: Option<smithay::output::Output>,
+}
+
+impl Default for Zoom {
+    fn default() -> Self {
+        Zoom { from: 1.0, to: 1.0, timer: Timer::new(0.0), output: None }
+    }
+}
+
+impl Zoom {
+    pub fn value(&self) -> f64 {
+        self.from + (self.to - self.from) * SETTLE.at(self.timer.t())
+    }
+
+    fn aim(&mut self, to: f64) {
+        if to != self.to {
+            *self = Zoom { from: self.value(), to, timer: Timer::new(ZOOM_MS), output: self.output.take() };
+        }
+    }
+}
 
 impl Curve {
     /// The eased value at linear progress `x` (0..=1).
@@ -185,7 +218,8 @@ impl Den {
         let map = layer_map_for_output(&output);
         let dock = map.layers().find(|l| l.namespace() == "den-dock").and_then(|l| map.layer_geometry(l));
         match dock {
-            Some(g) => (screen.loc + g.loc).to_f64() + g.size.to_f64().downscale(2.0).to_point(),
+            // The dock layer is full width with room above the tiles, so aim at the tiles: ~40 px up from its bottom.
+            Some(g) => (screen.loc + g.loc).to_f64() + Point::from((g.size.w as f64 / 2.0, g.size.h as f64 - 40.0)),
             None => (screen.loc.x as f64 + screen.size.w as f64 / 2.0, (screen.loc.y + screen.size.h) as f64).into(),
         }
     }
@@ -213,6 +247,16 @@ impl Den {
         if self.slide.as_ref().is_some_and(|s| s.timer.done()) {
             self.slide = None;
         }
+        // The launcher drops its keyboard grab the moment it starts closing, so the desktop eases back with it.
+        let launcher = self.space.outputs().find(|o| {
+            layer_map_for_output(o).layers().any(|l| {
+                l.namespace() == "den-apps" && l.cached_state().keyboard_interactivity != smithay::wayland::shell::wlr_layer::KeyboardInteractivity::None
+            })
+        }).cloned();
+        if let Some(o) = &launcher {
+            self.zoom.output = Some(o.clone());
+        }
+        self.zoom.aim(if launcher.is_some() && !self.reduce_motion { LAUNCHER_ZOOM } else { 1.0 });
     }
 }
 
@@ -230,5 +274,16 @@ mod tests {
         assert!((1..20).map(|i| OPEN.at(i as f64 / 20.0)).any(|v| v > 1.0));
         // ease-out is ahead of linear halfway.
         assert!(EASE_OUT.at(0.5) > 0.5);
+    }
+
+    #[test]
+    fn zoom_starts_where_it_is() {
+        let mut z = Zoom::default();
+        assert_eq!(z.value(), 1.0);
+        z.aim(LAUNCHER_ZOOM);
+        assert!((z.value() - 1.0).abs() < 0.01, "no jump when the launcher opens");
+        // Turning back mid-way eases from the current value, not from the far end.
+        z.aim(1.0);
+        assert!((z.value() - 1.0).abs() < 0.01);
     }
 }

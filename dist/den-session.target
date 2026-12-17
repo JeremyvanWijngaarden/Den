@@ -1,0 +1,10 @@
+# Den's systemd user session; installed as /usr/lib/systemd/user/den-session.target and started
+# by den-session. Like Plasma's own target it brings up graphical-session.target, which systemd
+# will not start by hand, and with it the XDG autostart entries (login items); stopping it at
+# logout ends them again.
+[Unit]
+Description=Den desktop session
+BindsTo=graphical-session.target
+Wants=graphical-session-pre.target xdg-desktop-autostart.target
+After=graphical-session-pre.target
+Before=xdg-desktop-autostart.target

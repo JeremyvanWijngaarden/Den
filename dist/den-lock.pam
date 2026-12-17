@@ -1,2 +1,3 @@
 # PAM stack for Den's lock screen; installed as /etc/pam.d/den-lock.
-auth include login
+auth    include login
+account include login

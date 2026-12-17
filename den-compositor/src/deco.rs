@@ -52,7 +52,7 @@ struct Deco {
     restore: Option<Point<i32, Logical>>,
     /// Rendered title, keyed by its text, focus state and room.
     /// (title, active, room, scale bits), the text rasterised at the screen's scale, its logical size.
-    title: Option<((String, bool, i32, u64), MemoryRenderBuffer, (i32, i32))>,
+    title: Option<((String, bool, i32, u64), MemoryRenderBuffer, (i32, i32), (i32, i32))>,
 }
 
 impl Deco {
@@ -167,7 +167,7 @@ pub fn elements(
             let s = scale.x as f32;
             d.title = crate::text::render(title, 12.0 * s, color, (room as f32 * s) as i32).map(|(px, w, h)| {
                 let buf = MemoryRenderBuffer::from_slice(&px, Fourcc::Argb8888, (w, h), 1, Transform::Normal, None);
-                (key, buf, ((w as f32 / s).ceil() as i32, (h as f32 / s).ceil() as i32))
+                (key, buf, ((w as f32 / s).ceil() as i32, (h as f32 / s).ceil() as i32), (w, h))
             });
         }
         let [r, g, b, a] = if active { BAR_ACTIVE } else { BAR_INACTIVE };
@@ -184,11 +184,13 @@ pub fn elements(
                     .map(DenElement::Memory)
             })
             .collect();
-        if let Some((_, buf, (w, h))) = &d.title {
+        if let Some((_, buf, (w, h), px)) = &d.title {
             let at = bar.loc + Point::<i32, Logical>::from(((bar.size.w - w) / 2, (TITLE_H - h) / 2));
             let pos = at.to_physical_precise_round::<f64, i32>(scale).to_f64();
             let size = Some((*w, *h).into());
-            if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(renderer, pos, buf, None, None, size, Kind::Unspecified) {
+            // The whole buffer as source: without it smithay samples only `size` of it, a quarter at 200%.
+            let src = Some(Rectangle::from_size(smithay::utils::Size::from((px.0 as f64, px.1 as f64))));
+            if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(renderer, pos, buf, None, src, size, Kind::Unspecified) {
                 out.push(DenElement::Memory(e));
             }
         }

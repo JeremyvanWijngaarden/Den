@@ -1,9 +1,13 @@
 //! Den shell: top bar, dock and control center as layer-shell surfaces.
 //! `den-shell --lock` is the lock screen instead (started by den-compositor).
 
+mod apps;
 mod lock;
 mod notify;
+mod osd;
 mod panels;
+mod shot;
+mod tray;
 
 use gtk::prelude::*;
 use gtk::{gio, glib, Align, Orientation};
@@ -28,22 +32,25 @@ const SWITCHES: &str = "M7 4h10a3 3 0 0 1 0 6H7a3 3 0 0 1 0-6M7 14h10a3 3 0 0 1 
 const SUN: &str = "M12 8a4 4 0 1 0 0 8a4 4 0 1 0 0-8M12 2.5v2M12 19.5v2M2.5 12h2M19.5 12h2M5.3 5.3l1.4 1.4M17.3 17.3l1.4 1.4M5.3 18.7l1.4-1.4M17.3 6.7l1.4-1.4";
 const MUSIC: &str = "M9 18V6l10-2v12M9 18a2.5 2.5 0 1 1-5 0a2.5 2.5 0 1 1 5 0M19 16a2.5 2.5 0 1 1-5 0a2.5 2.5 0 1 1 5 0";
 
-/// Dock apps: (label, tile colour, icon colour, icon path, command, Wayland app_id). The calendar tile sits after the first five.
-/// The app_id links a tile to its windows; Foto's opens a folder in Dolphin, so it has none of its own.
-const DOCK_APPS: &[(&str, &str, &str, &str, &str, &str)] = &[
-    ("Bestanden", "#3c7fbf", WHITE, "M3 7.5A1.5 1.5 0 0 1 4.5 6H9l2 2h8.5A1.5 1.5 0 0 1 21 9.5v8A1.5 1.5 0 0 1 19.5 19h-15A1.5 1.5 0 0 1 3 17.5z", "xdg-open ~", "org.kde.dolphin"),
-    ("Terminal", "#151a19", ACCENT, "M5 8l4 4-4 4M12 16h7", "kitty", "kitty"),
-    ("Browser", "#c25a26", WHITE, "M12 3a9 9 0 1 0 0 18a9 9 0 1 0 0-18M3 12h18M12 3c2.5 2.7 3.8 5.7 3.8 9s-1.3 6.3-3.8 9c-2.5-2.7-3.8-5.7-3.8-9S9.5 5.7 12 3", "xdg-open https://", "google-chrome"),
-    ("Mail", "#2f78b5", WHITE, "M4 6h16v12H4zM4 7l8 6 8-6", "xdg-open mailto:", "thunderbird"),
-    ("Berichten", "#2e8a5e", WHITE, "M5 5h14v10H9l-4 4z", "", ""),
-    ("Muziek", "#b8304f", WHITE, MUSIC, "", ""),
-    ("Foto\u{2019}s", "#7a5bb5", WHITE, "M4 5h16v14H4zM4 16l5-5 4 4 3-3 4 4M15.5 9.5h.01", "xdg-open ~/Pictures", ""),
-    ("Code", "#2f4f9e", WHITE, "M8 8l-4 4 4 4M16 8l4 4-4 4M13.5 6l-3 12", "", ""),
-    ("Instellingen", "#5b6461", WHITE, "M4 7h9M17 7h3M15 5a2 2 0 1 0 0 4a2 2 0 1 0 0-4M4 17h3M11 17h9M9 15a2 2 0 1 0 0 4a2 2 0 1 0 0-4", "den-settings", "dev.den.Settings"),
+/// Dock apps: (label, tile gradient top and bottom, sheen on its top half, art, art size, command,
+/// Wayland app_id), as in the design. Art is SVG in a 24 box; the terminal's (empty) is a little screen.
+/// The calendar tile sits after the first five. The app_id links a tile to its windows; Foto's opens a
+/// folder in Dolphin, so it has none of its own.
+const DOCK_APPS: &[(&str, &str, &str, f32, &str, i32, &str, &str)] = &[
+    ("Bestanden", "#6db6f2", "#2b6fc0", 0.18, r##"<path d="M3 7.5A1.5 1.5 0 0 1 4.5 6H9l2 2h8.5A1.5 1.5 0 0 1 21 9.5v8A1.5 1.5 0 0 1 19.5 19h-15A1.5 1.5 0 0 1 3 17.5z" fill="#ffffff" fill-opacity="0.95" stroke-opacity="0.95" stroke="#ffffff" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/>"##, 32, "xdg-open ~", "org.kde.dolphin"),
+    ("Terminal", "#3a4240", "#171c1b", 0.14, "", 0, "kitty", "kitty"),
+    ("Browser", "#f2a25c", "#c4521f", 0.18, r##"<path d="M12 3a9 9 0 1 0 0 18a9 9 0 1 0 0-18M3 12h18M12 3c2.5 2.7 3.8 5.7 3.8 9s-1.3 6.3-3.8 9c-2.5-2.7-3.8-5.7-3.8-9S9.5 5.7 12 3" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"##, 32, "xdg-open https://", "google-chrome"),
+    ("Mail", "#68b0f0", "#2569b8", 0.18, r##"<path d="M3.5 6h17v12h-17zM3.5 6.5l8.5 6.5 8.5-6.5" fill="#ffffff" fill-opacity="0.95" stroke="#2a6db8" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>"##, 32, "xdg-open mailto:", "thunderbird"),
+    ("Berichten", "#6fd69a", "#269358", 0.18, r##"<path d="M12 4c4.7 0 8.5 3.1 8.5 7s-3.8 7-8.5 7c-1 0-2-.1-2.9-.4L5 20l1.1-3.6C4.4 15 3.5 13.1 3.5 11c0-3.9 3.8-7 8.5-7z" fill="#ffffff" stroke="#ffffff" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/>"##, 32, "", ""),
+    ("Muziek", "#ff7a94", "#d42f55", 0.18, r##"<path d="M9 18V6l10-2v12M9 18a2.5 2.5 0 1 1-5 0a2.5 2.5 0 1 1 5 0M19 16a2.5 2.5 0 1 1-5 0a2.5 2.5 0 1 1 5 0" fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>"##, 32, "", ""),
+    ("Foto\u{2019}s", "#ffffff", "#e4e9e7", 0.00, r##"<g transform="scale(0.6667)"><circle cx="24.5" cy="11.5" r="4.5" fill="#e2a96b"/><path d="M3 30l10-13 7 9 4-5 9 9z" fill="#3c8a6c"/><path d="M13 17l7 9-3.5 4H3z" fill="#2f6a55"/></g>"##, 36, "xdg-open ~/Pictures", ""),
+    ("Code", "#7d8ff0", "#3446b0", 0.18, r##"<path d="M8 7l-5 5 5 5M16 7l5 5-5 5M14 4.5l-4 15" fill="none" stroke="#ffffff" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/>"##, 32, "", ""),
+    ("Instellingen", "#a3aba8", "#5d6663", 0.18, r##"<path d="M12 8.5a3.5 3.5 0 1 0 0 7a3.5 3.5 0 1 0 0-7M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3M5.3 5.3l2.1 2.1M16.6 16.6l2.1 2.1M5.3 18.7l2.1-2.1M16.6 7.4l2.1-2.1" fill="none" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>"##, 32, "den-settings", "dev.den.Settings"),
 ];
-const DOCK_PLACES: &[(&str, &str, &str)] = &[
-    ("Downloads", "M12 4v11M7 10l5 5 5-5M5 20h14", "xdg-open ~/Downloads"),
-    ("Prullenbak", "M5 7h14M10 7V5h4v2M7 7l1 12h8l1-12M10.5 11v5M13.5 11v5", "xdg-open trash:///"),
+/// After the separator, on no tile: (label, art, size, command).
+const DOCK_PLACES: &[(&str, &str, i32, &str)] = &[
+    ("Downloads", r##"<defs><linearGradient id="dl" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#5aa7e8"/><stop offset="1" stop-color="#2f78c4"/></linearGradient></defs><g transform="scale(0.5) translate(0 2)"><rect x="6" y="2" width="34" height="40" rx="4" fill="#e9edeb" transform="rotate(-10 23 22)"/><rect x="9" y="1" width="34" height="40" rx="4" fill="#f6f8f7" transform="rotate(6 26 21)"/><rect x="2" y="14" width="44" height="30" rx="6" fill="url(#dl)"/><path d="M12 5v11M7 11l5 5 5-5" transform="translate(15 20) scale(0.75)" fill="none" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></g>"##, 48, "xdg-open ~/Downloads"),
+    ("Prullenbak", r##"<g transform="scale(0.5714) translate(2 0)"><path d="M6 8h26l-3 31H9z" fill="#ebf0ee" fill-opacity="0.18" stroke="#f5f8f6" stroke-opacity="0.85" stroke-width="1.6" stroke-linejoin="round"/><path d="M12.5 13l1.5 22M19 13v22M25.5 13l-1.5 22M8 20h22M8.7 27h20.6" fill="none" stroke="#f5f8f6" stroke-opacity="0.5" stroke-width="1.1"/><rect x="4" y="5" width="30" height="4" rx="2" fill="#f5f8f6" fill-opacity="0.85"/></g>"##, 46, "xdg-open trash:///"),
 ];
 
 const DAYS: [&str; 7] = ["ma", "di", "wo", "do", "vr", "za", "zo"];
@@ -64,10 +71,23 @@ fn main() -> glib::ExitCode {
             let nc = notify::center(app, &notes);
             let cc = control_center(app, &hub, &notes);
             bar(app, &cc, &nc, &hub);
-            dock(app, &hub);
+            let apps = apps::Apps::new(app);
+            dock(app, &hub, &apps);
+            APPS.set(Some(apps));
+            HUB.set(Some(hub));
         }
-        if cmd.arguments().iter().any(|a| a == "--launcher") {
+        let args = cmd.arguments();
+        if args.iter().any(|a| a == "--launcher") {
             panels::launcher(app);
+        }
+        if args.iter().any(|a| a == "--apps") {
+            APPS.with_borrow(|a| a.as_ref().map(|a| a.toggle()));
+        }
+        if args.iter().any(|a| a == "--shot") {
+            HUB.with_borrow(|h| h.as_ref().map(|h| shot::pick(app, h)));
+        }
+        if let Some(what) = args.iter().skip_while(|a| *a != "--osd").nth(1) {
+            osd::key(app, &what.to_string_lossy());
         }
         glib::ExitCode::SUCCESS
     });
@@ -77,6 +97,10 @@ fn main() -> glib::ExitCode {
 thread_local! {
     /// Verminder beweging, as Den last reported it.
     static REDUCE: Cell<bool> = const { Cell::new(false) };
+    /// The app launcher, for `den-shell --apps`.
+    static APPS: RefCell<Option<Rc<apps::Apps>>> = const { RefCell::new(None) };
+    /// The compositor link, for `den-shell --shot`.
+    static HUB: RefCell<Option<Rc<Hub>>> = const { RefCell::new(None) };
 }
 
 /// Plays the design's panel opening each time `w` appears: 160 ms grow from 96% and fade in,
@@ -91,8 +115,10 @@ fn panel_in(w: &impl IsA<gtk::Widget>) {
 
 fn load_css() {
     let mut css = include_str!("style.css").to_owned();
-    for (i, (_, bg, ..)) in DOCK_APPS.iter().enumerate() {
-        css += &format!("window.den .tile-{i} {{ background-color: {bg}; }}\n");
+    for (i, (_, top, bottom, sheen, ..)) in DOCK_APPS.iter().enumerate() {
+        css += &format!(
+            "window.den .tile-{i} {{ background-image: linear-gradient(180deg, rgba(255, 255, 255, {sheen}), rgba(255, 255, 255, 0) 50%), linear-gradient(180deg, {top}, {bottom}); }}\n"
+        );
     }
     let provider = gtk::CssProvider::new();
     provider.load_from_string(&css);
@@ -288,6 +314,13 @@ fn bar(app: &gtk::Application, cc: &gtk::ApplicationWindow, nc: &gtk::Applicatio
         app_name.set_text(&state.focused().map_or_else(|| "Den".to_owned(), |w| den_ipc::app_name(&w.app_id)));
     });
 
+    let tray = tray::Tray::start();
+    let sep = hbox(0, "tray-sep");
+    sep.set_valign(Align::Center);
+    tray.row.bind_property("visible", &sep, "visible").sync_create().build();
+    status.append(&tray.row);
+    status.append(&sep);
+    std::mem::forget(tray); // lives as long as the bar
     let cc_btn = button(&icon(SWITCHES, FG, 16), "Bedieningspaneel", "bar-btn");
     for (name, d) in [("Wifi", WIFI), ("Geluid", SPEAKER)] {
         let b = button(&icon(d, FG, 16), name, "bar-btn");
@@ -450,26 +483,41 @@ fn tick(f: impl Fn(&glib::DateTime) + 'static) {
 
 // ---------- dock ----------
 
-fn dock(app: &gtk::Application, hub: &Rc<Hub>) {
-    let win = layer_window(app, "den-dock", Layer::Top, &[Edge::Bottom]);
+fn dock(app: &gtk::Application, hub: &Rc<Hub>, apps: &Rc<apps::Apps>) {
+    // Overlay, so it stays above the app launcher (Top) as in the design.
+    // Full width and a fixed height: magnifying and bouncing then never resize the surface, which
+    // cost a round trip to Den per pointer move and made the dock judder.
+    let win = layer_window(app, "den-dock", Layer::Overlay, &[Edge::Bottom, Edge::Left, Edge::Right]);
     win.set_margin(Edge::Bottom, 10);
 
-    let row = hbox(8, "dock");
+    let row = hbox(4, "dock");
     row.set_valign(Align::End);
+    row.set_vexpand(true); // fill the tall window so End puts the dock at its bottom
+    row.set_halign(Align::Center);
     // Tiles grow under the pointer (magnification), with their icon.
-    let tiles: Rc<RefCell<Vec<(gtk::Widget, Option<gtk::Image>)>>> = Rc::default();
-    for (i, (name, _, fg, d, cmd, app_id)) in DOCK_APPS.iter().enumerate() {
+    let tiles: Rc<RefCell<Vec<(gtk::Widget, Option<(gtk::Image, i32)>)>>> = Rc::default();
+    let apps_tile = apps::dock_tile(apps);
+    apps.set_origin(&apps_tile, &win);
+    let art = apps_tile.child().and_then(|c| c.downcast::<gtk::Image>().ok()).map(|i| (i, 30));
+    tiles.borrow_mut().push((apps_tile.clone().upcast(), art));
+    let (slot, _) = dock_slot(&apps_tile);
+    row.append(&slot);
+    for (i, (name, _, _, _, art, size, cmd, app_id)) in DOCK_APPS.iter().enumerate() {
         if i == 5 {
             row.append(&dock_slot(&calendar_tile()).0);
         }
-        let img = icon(d, fg, 28);
-        let b = button(&img, name, "tile");
+        let (b, img) = if art.is_empty() {
+            // The terminal: a little dark screen with a prompt (SVG here draws no text).
+            let screen = hbox(0, "term");
+            screen.append(&label(">_", "term-prompt"));
+            (button(&screen, name, "tile"), None)
+        } else {
+            let img = svg(art, WHITE, *size);
+            (button(&img, name, "tile"), Some((img, *size)))
+        };
         b.set_tooltip_text(Some(name));
-        tiles.borrow_mut().push((b.clone().upcast(), Some(img)));
+        tiles.borrow_mut().push((b.clone().upcast(), img));
         b.add_css_class(&format!("tile-{i}"));
-        if *fg != WHITE {
-            b.add_css_class("tile-dark"); // the near-black terminal tile needs an outline
-        }
         let (h, tile) = (hub.clone(), b.clone());
         b.connect_clicked(move |_| {
             // A running app comes forward (cycling through its windows); otherwise start it.
@@ -499,39 +547,46 @@ fn dock(app: &gtk::Application, hub: &Rc<Hub>) {
     let sep = hbox(0, "dock-sep");
     sep.set_valign(Align::Start);
     row.append(&sep);
-    for (name, d, cmd) in DOCK_PLACES {
-        let img = icon(d, FG, 28);
+    for (name, art, size, cmd) in DOCK_PLACES {
+        let img = svg(art, WHITE, *size);
         let b = button(&img, name, "tile");
         b.set_tooltip_text(Some(name));
-        tiles.borrow_mut().push((b.clone().upcast(), Some(img)));
+        tiles.borrow_mut().push((b.clone().upcast(), Some((img, *size))));
         b.add_css_class("tile-place");
         b.connect_clicked(move |_| run(cmd));
         row.append(&dock_slot(&b).0);
     }
     magnify(&row, tiles);
 
-    // Room above the dock for the bounce; clicks there go to the windows below.
+    // Room above the dock for magnified tiles and the bounce; clicks there and beside it go to the windows below.
     let column = vbox(0, "");
-    column.set_margin_top(BOUNCE_ROOM);
+    column.set_size_request(-1, DOCK_H);
     column.append(&row);
     win.set_child(Some(&column));
     let r = row.clone();
     win.connect_realize(move |win| {
-        let (w, r) = (win.clone(), r.clone());
-        if let Some(surface) = win.surface() {
-            surface.connect_layout(move |_, _, _| clip_input(&w, &r));
+        let (w, r, last) = (win.clone(), r.clone(), Cell::new([0; 4]));
+        if let Some(clock) = win.frame_clock() {
+            clock.connect_after_paint(move |_| clip_input(&w, &r, &last));
         }
     });
+    // Windows stop above the dock at rest (magnified tiles may overlap them) with a small gap; Den adds the margin.
+    let (_, rest, _, _) = row.measure(Orientation::Vertical, -1);
+    win.set_exclusive_zone(rest + 8);
     win.present();
 }
 
-const BOUNCE_ROOM: i32 = 24;
+/// The dock window's height: the dock at rest (~80) plus room for 155% tiles and the 20 px bounce.
+const DOCK_H: i32 = 140;
 
-/// Only `area` of `win` takes pointer input.
-fn clip_input(win: &gtk::ApplicationWindow, area: &impl IsA<gtk::Widget>) {
+/// Only `area` of `win` takes pointer input. Updated after each paint, only when it changed.
+fn clip_input(win: &gtk::ApplicationWindow, area: &impl IsA<gtk::Widget>, last: &Cell<[i32; 4]>) {
     let (Some(surface), Some(b)) = (win.surface(), area.compute_bounds(win)) else { return };
-    let r = gtk::cairo::RectangleInt::new(b.x() as i32, b.y() as i32, b.width().ceil() as i32, b.height().ceil() as i32);
-    surface.set_input_region(Some(&gtk::cairo::Region::create_rectangle(&r)));
+    let rect = [b.x() as i32, b.y() as i32, b.width().ceil() as i32, b.height().ceil() as i32];
+    if last.replace(rect) != rect {
+        let r = gtk::cairo::RectangleInt::new(rect[0], rect[1], rect[2], rect[3]);
+        surface.set_input_region(Some(&gtk::cairo::Region::create_rectangle(&r)));
+    }
 }
 
 /// The design's "App starten": the tile jumps (20 px, then 10 px) each second until the app's first
@@ -546,9 +601,8 @@ fn bounce(tile: &gtk::Button, secs: u32) {
 }
 
 /// Dock magnification: up to 155% with a cosine fall-off over 150 px around the pointer.
-fn magnify(row: &gtk::Box, tiles: Rc<RefCell<Vec<(gtk::Widget, Option<gtk::Image>)>>>) {
+fn magnify(row: &gtk::Box, tiles: Rc<RefCell<Vec<(gtk::Widget, Option<(gtk::Image, i32)>)>>>) {
     const BASE: f64 = 54.0;
-    const ICON: f64 = 28.0;
     let centres: Rc<RefCell<Vec<f64>>> = Rc::default();
     let motion = gtk::EventControllerMotion::new();
     let (t, c, r) = (tiles.clone(), centres.clone(), row.clone());
@@ -568,16 +622,16 @@ fn magnify(row: &gtk::Box, tiles: Rc<RefCell<Vec<(gtk::Widget, Option<gtk::Image
             let s = 1.0 + 0.55 * (0.5 - 0.5 * (std::f64::consts::PI * near).cos());
             let size = (BASE * s).round() as i32;
             tile.set_size_request(size, size);
-            if let Some(img) = img {
-                img.set_pixel_size((ICON * s).round() as i32);
+            if let Some((img, art)) = img {
+                img.set_pixel_size((*art as f64 * s).round() as i32);
             }
         }
     });
     motion.connect_leave(move |_| {
         for (tile, img) in tiles.borrow().iter() {
             tile.set_size_request(-1, -1);
-            if let Some(img) = img {
-                img.set_pixel_size(ICON as i32);
+            if let Some((img, art)) = img {
+                img.set_pixel_size(*art);
             }
         }
     });
@@ -586,7 +640,7 @@ fn magnify(row: &gtk::Box, tiles: Rc<RefCell<Vec<(gtk::Widget, Option<gtk::Image
 
 /// A tile with the running-app dot under it; returns the slot and the dot.
 fn dock_slot(tile: &impl IsA<gtk::Widget>) -> (gtk::Box, gtk::Box) {
-    let slot = vbox(4, "");
+    let slot = vbox(3, "");
     let dot = hbox(0, "dock-dot");
     dot.set_halign(Align::Center);
     slot.append(tile);
@@ -660,9 +714,9 @@ fn control_center(app: &gtk::Application, hub: &Rc<Hub>, notes: &Rc<notify::Note
     top.attach(&quick, 1, 0, 1, 1);
     panel.append(&top);
 
-    let brightness = output("brightnessctl -m").and_then(|s| parse_brightnessctl(&s));
+    let brightness = || output(osd::BRIGHTNESS_GET).and_then(|s| parse_brightnessctl(&s));
     panel.append(&slider("Scherm", "M12 8a4 4 0 1 0 0 8a4 4 0 1 0 0-8M12 2.5v2M12 19.5v2M2.5 12h2M19.5 12h2", brightness, |v| format!("brightnessctl set {v}%")));
-    let volume = output("wpctl get-volume @DEFAULT_AUDIO_SINK@").and_then(|s| parse_wpctl(&s));
+    let volume = || output(osd::VOLUME_GET).and_then(|s| parse_wpctl(&s));
     panel.append(&slider("Geluid", "M4 9.5h3.5L12 5.5v13l-4.5-4H4zM15.5 9a4 4 0 0 1 0 6", volume, |v| format!("wpctl set-volume @DEFAULT_AUDIO_SINK@ {v}%")));
     panel.append(&media(&win));
     panel.append(&session_row(&win, hub));
@@ -759,7 +813,9 @@ fn toggle(name: &'static str, d: &'static str, on: bool, on_cmd: &'static str, o
 }
 
 /// A titled slider card; hidden when the value can't be read (no backlight, no audio sink).
-fn slider(title: &str, d: &str, value: Option<f64>, set_cmd: fn(u32) -> String) -> gtk::Box {
+/// A level slider that reads `get` afresh each time the panel opens, since keys may have changed it.
+fn slider(title: &str, d: &str, get: fn() -> Option<f64>, set_cmd: fn(u32) -> String) -> gtk::Box {
+    let value = get();
     let card = vbox(8, "card");
     card.add_css_class("slider-card");
     card.set_visible(value.is_some());
@@ -768,7 +824,21 @@ fn slider(title: &str, d: &str, value: Option<f64>, set_cmd: fn(u32) -> String) 
     scale.set_value(value.unwrap_or(0.0));
     scale.add_css_class("cc-slider");
     scale.update_property(&[gtk::accessible::Property::Label(title)]);
-    scale.connect_value_changed(move |s| run(&set_cmd(s.value().round() as u32)));
+    let syncing = Rc::new(Cell::new(false));
+    let sync = syncing.clone();
+    scale.connect_value_changed(move |s| {
+        if !sync.get() {
+            run(&set_cmd(s.value().round() as u32));
+        }
+    });
+    let s = scale.clone();
+    card.connect_map(move |_| {
+        if let Some(v) = get() {
+            syncing.set(true);
+            s.set_value(v);
+            syncing.set(false);
+        }
+    });
     let over = gtk::Overlay::new();
     over.set_child(Some(&scale));
     let img = icon(d, "#3a4440", 14);

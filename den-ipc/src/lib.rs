@@ -70,6 +70,9 @@ pub enum Command {
     SetReduceMotion(bool),
     /// Render a screen at this scale (1.25 = 125%) and remember it.
     SetScale { screen: String, scale: f64 },
+    /// Save a screenshot and copy it: of x, y, w, h (logical pixels) on the screen showing the shell's
+    /// selection overlay, or of the whole screen under the pointer.
+    Screenshot(Option<[i32; 4]>),
 }
 
 /// Friendly names for apps Den knows by their Wayland app_id; shown in the bar, overview and Alt+Tab.

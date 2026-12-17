@@ -122,7 +122,8 @@ impl Notes {
         self: &Rc<Self>,
         (app, replaces, app_icon, summary, body, actions, hints, timeout): (String, u32, String, String, String, Vec<String>, HashMap<String, glib::Variant>, i32),
     ) -> u32 {
-        let hint = |k: &str| hints.get(k).map(|v| v.as_variant().unwrap_or_else(|| v.clone()));
+        // Values usually arrive unboxed; unbox the odd one that is still a "v".
+        let hint = |k: &str| hints.get(k).map(|v| if v.type_() == glib::VariantTy::VARIANT { v.as_variant().unwrap_or_else(|| v.clone()) } else { v.clone() });
         let critical = hint("urgency").and_then(|v| v.get::<u8>()) == Some(2);
         let desktop = hint("desktop-entry").and_then(|v| v.get::<String>()).and_then(|d| {
             let id = format!("{d}.desktop");

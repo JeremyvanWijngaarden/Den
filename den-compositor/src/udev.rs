@@ -1,7 +1,7 @@
 //! DRM/KMS backend: Den as the real session on a TTY, with libseat for device access, libinput
 //! for input and GBM/EGL for rendering. Chosen when Den is not started inside another desktop.
 
-use std::{cell::RefCell, collections::HashMap, rc::Rc, time::Duration};
+use std::{cell::RefCell, collections::HashMap, rc::Rc, time::{Duration, Instant}};
 
 use smithay::{
     backend::{
@@ -23,6 +23,7 @@ use smithay::{
     output::{Mode as OutputMode, Output, PhysicalProperties, Subpixel},
     reexports::{
         calloop::{
+            ping::make_ping,
             timer::{TimeoutAction, Timer},
             EventLoop, LoopHandle,
         },
@@ -49,6 +50,11 @@ struct Screen {
     compositor: Compositor,
     output: Output,
     global: GlobalId,
+    /// A frame is waiting for its vblank; the next one is drawn then.
+    queued: bool,
+    /// A wake-up at the next expected vblank is set (see `render`).
+    waiting: bool,
+    last_vblank: Instant,
 }
 
 struct Gpu {
@@ -116,8 +122,10 @@ pub fn init_udev(event_loop: &mut EventLoop<'static, Den>, state: &mut Den) -> R
                 if let Err(e) = screen.compositor.frame_submitted() {
                     tracing::warn!("frame not submitted: {e}");
                 }
+                screen.queued = false;
+                screen.last_vblank = Instant::now();
             }
-            render(&g, crtc, state, &h);
+            render(&g, crtc, state, &h, true);
         }
         DrmEvent::Error(e) => tracing::error!("DRM error: {e}"),
     })?;
@@ -153,6 +161,7 @@ pub fn init_udev(event_loop: &mut EventLoop<'static, Den>, state: &mut Den) -> R
                 }
                 for screen in gpu.screens.values_mut() {
                     screen.compositor.reset_state().ok();
+                    screen.queued = false;
                 }
                 gpu.active = true;
             }
@@ -160,10 +169,22 @@ pub fn init_udev(event_loop: &mut EventLoop<'static, Den>, state: &mut Den) -> R
             scan(&g, state, &h);
             let crtcs: Vec<_> = g.borrow().screens.keys().copied().collect();
             for crtc in crtcs {
-                render(&g, crtc, state, &h);
+                render(&g, crtc, state, &h, true);
             }
         }
     })?;
+
+    // Something changed (a client commit, input, IPC): draw now on every idle screen, instead of
+    // waiting for a poll, so a client's frame makes the very next vblank.
+    let (ping, wake) = make_ping()?;
+    let (g, h) = (gpu.clone(), handle.clone());
+    handle.insert_source(wake, move |_, _, state| {
+        let crtcs: Vec<_> = g.borrow().screens.keys().copied().collect();
+        for crtc in crtcs {
+            render(&g, crtc, state, &h, false);
+        }
+    })?;
+    state.wake = Some(ping);
 
     Ok(())
 }
@@ -214,7 +235,7 @@ fn scan(gpu: &Shared, state: &mut Den, handle: &LoopHandle<'static, Den>) {
     };
     state.arrange_outputs();
     for crtc in added {
-        render(gpu, crtc, state, handle);
+        render(gpu, crtc, state, handle, true);
     }
 }
 
@@ -283,45 +304,73 @@ fn light_up(
             return Err(e.into());
         }
     };
-    g.screens.insert(crtc, Screen { connector: info.handle(), compositor, output, global });
+    g.screens.insert(crtc, Screen { connector: info.handle(), compositor, output, global, queued: false, waiting: false, last_vblank: Instant::now() });
     Ok(crtc)
 }
 
-/// Draws a frame on one screen. The next follows on its vblank, or after about one refresh when nothing changed.
-fn render(gpu: &Shared, crtc: crtc::Handle, state: &mut Den, handle: &LoopHandle<'static, Den>) {
+/// Draws a frame on one screen, unless one is still waiting for its vblank (then the vblank draws next).
+/// `at_vblank`: called on a vblank or at the time one would have come, which is when frame callbacks
+/// go out. A change between vblanks with nothing new on screen waits for the next expected vblank, so
+/// clients keep the screen's rhythm and Den never spins.
+fn render(gpu: &Shared, crtc: crtc::Handle, state: &mut Den, handle: &LoopHandle<'static, Den>, at_vblank: bool) {
     let mut guard = gpu.borrow_mut();
     if !guard.active {
         return; // resumed by ActivateSession
     }
     let Gpu { renderer, ui, cursors, screens, .. } = &mut *guard;
-    let Some(Screen { compositor, output, .. }) = screens.get_mut(&crtc) else { return }; // unplugged
-    let origin = state.space.output_geometry(output).unwrap_or_default().loc.to_f64();
+    let Some(screen) = screens.get_mut(&crtc) else { return }; // unplugged
+    if state.shot.as_ref().is_some_and(|s| s.output == screen.output) {
+        let shot = state.shot.take().expect("checked");
+        crate::shot::take(state, renderer, ui, shot);
+    }
+    if screen.queued {
+        return;
+    }
+    let output = screen.output.clone();
+    let origin = state.space.output_geometry(&output).unwrap_or_default().loc.to_f64();
     let pointer = state.seat.get_pointer().expect("pointer").current_location();
     let mut elements = cursors.elements(renderer, state, pointer - origin, output.current_scale().fractional_scale());
-    elements.extend(frame_elements(state, renderer, ui, output));
-    let queued = match compositor.render_frame(renderer, &elements, BACKGROUND, FrameFlags::DEFAULT) {
-        Ok(frame) if !frame.is_empty => match compositor.queue_frame(()) {
-            Ok(()) => true,
+    elements.extend(frame_elements(state, renderer, ui, &output));
+    let (queued, failed) = match screen.compositor.render_frame(renderer, &elements, BACKGROUND, FrameFlags::DEFAULT) {
+        Ok(frame) if !frame.is_empty => match screen.compositor.queue_frame(()) {
+            Ok(()) => (true, false),
             Err(e) => {
                 tracing::warn!("could not queue frame: {e}");
-                false
+                (false, true)
             }
         },
-        Ok(_) => false,
+        Ok(_) => (false, false),
         Err(e) => {
             tracing::error!("render failed: {e}");
-            false
+            (false, true)
         }
     };
-    let output = output.clone();
+    screen.queued = queued;
+    let wait = if failed {
+        Some(Duration::from_millis(16))
+    } else if !queued && !at_vblank && !screen.waiting {
+        let refresh_mhz = output.current_mode().map_or(60_000, |m| m.refresh.max(1)) as u64;
+        let period = Duration::from_nanos(1_000_000_000_000 / refresh_mhz);
+        let since = screen.last_vblank.elapsed().as_nanos() % period.as_nanos();
+        Some(period - Duration::from_nanos(since as u64))
+    } else {
+        None
+    };
+    if wait.is_some() {
+        screen.waiting = true;
+    }
     drop(guard);
-    post_render(state, &output);
+    if queued || at_vblank {
+        post_render(state, &output);
+    }
 
-    if !queued {
+    if let Some(wait) = wait {
         let (gpu, h) = (gpu.clone(), handle.clone());
-        let retry = Timer::from_duration(Duration::from_millis(16));
-        let _ = handle.insert_source(retry, move |_, _, state| {
-            render(&gpu, crtc, state, &h);
+        let _ = handle.insert_source(Timer::from_duration(wait), move |_, _, state| {
+            if let Some(screen) = gpu.borrow_mut().screens.get_mut(&crtc) {
+                screen.waiting = false;
+            }
+            render(&gpu, crtc, state, &h, true);
             TimeoutAction::Drop
         });
     }

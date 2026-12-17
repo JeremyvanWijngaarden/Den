@@ -1,0 +1,119 @@
+/* Den "Pine" theme for the files app, taken from the design canvas (Apps › Files). @accent is filled in at load. */
+
+window.files {
+  background-color: #1a1e1d;
+  color: #ecefed;
+  font-family: Inter, system-ui, sans-serif;
+  font-size: 13px;
+  border-radius: 14px;
+}
+window.files.csd { border-radius: 14px; outline: 1px solid rgba(255, 255, 255, 0.1); outline-offset: -1px; }
+window.files .titlebar { min-height: 0; }
+
+window.files button {
+  background: none;
+  border: none;
+  box-shadow: none;
+  min-width: 0;
+  min-height: 0;
+  padding: 0;
+  color: #ecefed;
+}
+window.files scrolledwindow, window.files flowbox, window.files flowboxchild { background: none; padding: 0; }
+/* GTK 4.24's default scrollbar knob has a negative margin and warns about a negative min width */
+window.files scrollbar slider { margin: 0; }
+
+.muted { color: #a2aaa6; }
+.muted-12 { font-size: 12px; color: #a2aaa6; }
+
+/* ---- sidebar ---- */
+.sidebar {
+  padding: 14px 10px;
+  background-color: #262c2a;
+  border-right: 1px solid rgba(255, 255, 255, 0.06);
+  border-radius: 14px 0 0 14px;
+}
+.lights { padding: 2px 6px 14px; }
+window.files .light { min-width: 12px; min-height: 12px; border-radius: 6px; }
+window.files .light.close { background-color: #ff5f57; }
+window.files .light.minimize { background-color: #febc2e; }
+window.files .light.maximize { background-color: #28c840; }
+.group { padding: 4px 8px; font-size: 11px; font-weight: 600; color: #a2aaa6; }
+window.files .nav-item { min-height: 28px; padding: 0 8px; border-radius: 7px; color: #e6eae8; }
+window.files .nav-item:hover { background-color: rgba(255, 255, 255, 0.05); }
+window.files .nav-item.current { background-color: rgba(255, 255, 255, 0.1); }
+
+/* ---- toolbar ---- */
+.toolbar { min-height: 52px; padding: 0 14px; border-bottom: 1px solid rgba(255, 255, 255, 0.06); }
+window.files .nav-btn { min-width: 28px; min-height: 28px; border-radius: 6px; }
+window.files .nav-btn:hover { background-color: rgba(255, 255, 255, 0.08); }
+window.files .nav-btn:disabled { opacity: 0.45; }
+window.files .nav-btn:checked { background-color: rgba(255, 255, 255, 0.12); }
+.page-title { font-size: 15px; font-weight: 700; }
+
+.seg { padding: 2px; border-radius: 7px; background-color: rgba(255, 255, 255, 0.07); }
+window.files .seg > button { min-width: 32px; min-height: 24px; border-radius: 5px; opacity: 0.6; }
+window.files .seg > button:checked { background-color: rgba(255, 255, 255, 0.14); opacity: 1; }
+
+window.files entry.search-box {
+  min-height: 28px;
+  padding: 0 10px;
+  border: none;
+  border-radius: 7px;
+  box-shadow: none;
+  outline: none;
+  background-color: rgba(255, 255, 255, 0.07);
+  color: #ecefed;
+}
+window.files entry.search-box image { color: #a2aaa6; }
+window.files entry.search-box text placeholder { color: #8f9894; }
+
+/* ---- grid view ---- */
+.grid { padding: 18px 20px; }
+window.files .item { padding: 8px 4px 4px; border-radius: 10px; }
+.icon-frame { border-radius: 8px; }
+.item-name { padding: 1px 6px; border-radius: 5px; font-size: 12px; }
+window.files .item:hover .icon-frame { background-color: rgba(255, 255, 255, 0.05); }
+window.files .item.selected .icon-frame { background-color: rgba(255, 255, 255, 0.1); }
+window.files .item.selected .item-name { background-color: @accent; color: #0d211d; }
+
+.thumb { border-radius: 4px; }
+.thumb.grid { min-width: 54px; min-height: 38px; border: 2px solid #f2f5f3; box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35); }
+.thumb.small { min-width: 14px; min-height: 10px; border: 1px solid #f2f5f3; border-radius: 2px; }
+.pic { border-radius: 8px; }
+.ext { color: #ffffff; font-weight: 700; }
+.ext-grid { font-size: 8.5px; margin-bottom: 9px; }
+.ext-big { font-size: 15px; margin-bottom: 16px; }
+
+/* ---- list view ---- */
+.list-head { min-height: 28px; padding: 0 16px; border-bottom: 1px solid rgba(255, 255, 255, 0.06); }
+window.files .col-head { color: #a2aaa6; font-size: 11px; font-weight: 600; }
+window.files .col-head.sorted { color: #ecefed; }
+.arrow { font-size: 9px; color: @accent; }
+window.files .row { min-height: 28px; padding: 0 16px; }
+window.files .row:hover { background-color: rgba(255, 255, 255, 0.04); }
+.meta { color: #a2aaa6; font-feature-settings: "tnum"; }
+window.files .row.selected { background-color: @accent; color: #0d211d; }
+window.files .row.selected label, window.files .row.selected .meta { color: #0d211d; }
+
+/* ---- column view ---- */
+.column-scroll { border-right: 1px solid rgba(255, 255, 255, 0.06); }
+.column { padding: 6px; }
+window.files .column > .row { min-height: 26px; padding: 0 8px; border-radius: 6px; }
+
+.empty { color: #a2aaa6; }
+
+/* ---- info pane ---- */
+.info-pane { padding: 20px 18px; border-left: 1px solid rgba(255, 255, 255, 0.06); background-color: #1d2221; }
+.preview { border-radius: 12px; background-color: rgba(255, 255, 255, 0.04); }
+.info-name { font-size: 15px; font-weight: 700; }
+.info-table { border-top: 1px solid rgba(255, 255, 255, 0.06); font-size: 12px; }
+.info-row { padding: 7px 0; border-bottom: 1px solid rgba(255, 255, 255, 0.06); }
+window.files .open { min-height: 32px; border-radius: 8px; background-color: @accent; color: #0d211d; font-weight: 600; }
+
+/* ---- path bar + status ---- */
+.footer { min-height: 30px; padding: 0 14px; border-top: 1px solid rgba(255, 255, 255, 0.06); font-size: 11px; color: #a2aaa6; }
+window.files .crumb { color: #a2aaa6; }
+window.files .crumb:hover { color: #ecefed; }
+window.files .crumb.here { color: #ecefed; }
+.sep { color: #6f7773; }

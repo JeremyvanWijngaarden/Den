@@ -126,7 +126,9 @@ impl Ui {
 
     pub fn draw_label(&self, renderer: &mut GlesRenderer, label: &Label, at: Point<i32, Logical>) -> Option<DenElement> {
         let pos = at.to_f64().to_physical(self.scale);
-        MemoryRenderBufferRenderElement::from_buffer(renderer, pos, &label.buffer, Some(self.alpha), None, Some(label.size), Kind::Unspecified)
+        // The whole buffer as source: without it smithay samples only `size` of it, a quarter at 200%.
+        let src = Rectangle::from_size(Size::from((label.px.0 as f64, label.px.1 as f64)));
+        MemoryRenderBufferRenderElement::from_buffer(renderer, pos, &label.buffer, Some(self.alpha), Some(src), Some(label.size), Kind::Unspecified)
             .ok()
             .map(DenElement::Memory)
     }
@@ -161,6 +163,8 @@ pub struct Label {
     buffer: MemoryRenderBuffer,
     /// Logical size, for layout.
     pub size: Size<i32, Logical>,
+    /// Pixel size of the buffer, all of which is drawn.
+    px: (i32, i32),
 }
 
 fn label(text: &str, px: f32, color: [u8; 3], max_w: i32, scale: f32) -> Option<Label> {
@@ -179,7 +183,7 @@ fn label(text: &str, px: f32, color: [u8; 3], max_w: i32, scale: f32) -> Option<
                 let (px, w, h) = crate::text::render(text, px, color, max_w)?;
                 let buffer = MemoryRenderBuffer::from_slice(&px, Fourcc::Argb8888, (w, h), 1, Transform::Normal, None);
                 let logical = |v: i32| (v as f32 / scale).ceil() as i32;
-                Some(Label { buffer, size: (logical(w), logical(h)).into() })
+                Some(Label { buffer, size: (logical(w), logical(h)).into(), px: (w, h) })
             })
             .clone()
     })

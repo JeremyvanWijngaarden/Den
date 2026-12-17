@@ -4,7 +4,8 @@
 //! `den-compositor -c den-shell` starts the shell inside it.
 //! Keys: Super+Return terminal, Super+Q close window, Super+1..4 workspace,
 //! Super+Shift+1..4 move window there, Super+Tab overview, Super+L or Super+Shift+L lock,
-//! Alt+Tab / Alt+Shift+Tab switch windows, Super+Space search, Super+Escape quit.
+//! Alt+Tab / Alt+Shift+Tab switch windows, Super+Space search, Super+Escape quit,
+//! Print screenshot of an area, Shift+Print of the whole screen.
 
 mod anim;
 mod cursor;
@@ -16,6 +17,7 @@ mod keyboard;
 mod lock;
 mod overview;
 mod render;
+mod shot;
 mod state;
 mod switcher;
 mod text;
@@ -37,6 +39,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         udev::init_udev(&mut event_loop, &mut state)?;
     }
+    // Saved screenshots come back here to go on the clipboard.
+    let (done, saved) = smithay::reexports::calloop::channel::channel();
+    event_loop.handle().insert_source(saved, |event, _, state| {
+        if let smithay::reexports::calloop::channel::Event::Msg(png) = event {
+            state.offer_png(png);
+        }
+    })?;
+    state.shot_done = Some(done);
     if let Err(e) = ipc::listen(&event_loop, &mut state) {
         tracing::warn!("no IPC socket, the shell will show static state: {e}");
     }
@@ -52,6 +62,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     event_loop.run(None, &mut state, |state| {
         // Also here, not only after a frame: a hidden nested window draws none.
         state.tick_anims();
+        if std::mem::take(&mut state.dirty) {
+            if let Some(wake) = &state.wake {
+                wake.ping();
+            }
+        }
         ipc::broadcast(state);
         let _ = state.display_handle.flush_clients();
     })?;

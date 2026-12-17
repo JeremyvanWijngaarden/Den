@@ -95,7 +95,9 @@ impl Cursors {
         let at = pos.to_physical(scale) - hotspot.to_f64();
         // Drawn pixel for pixel: the image was picked for this scale.
         let size = px.to_f64().to_logical(scale).to_i32_round();
-        MemoryRenderBufferRenderElement::from_buffer(renderer, at, buffer, None, None, Some(size), Kind::Cursor)
+        // The whole image as source: without it smithay samples only `size` of it, a quarter at 200%.
+        let src = smithay::utils::Rectangle::from_size(px.to_f64().to_logical(1.0));
+        MemoryRenderBufferRenderElement::from_buffer(renderer, at, buffer, None, Some(src), Some(size), Kind::Cursor)
             .ok()
             .map(DenElement::Memory)
             .into_iter()

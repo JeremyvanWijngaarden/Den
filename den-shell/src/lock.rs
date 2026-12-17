@@ -50,7 +50,9 @@ pub fn run_lock() -> glib::ExitCode {
 fn authenticate(user: &str, password: &str) -> bool {
     let conversation = Conversation::with_credentials(user, password);
     let Ok(mut context) = Context::new(pam_service(), Some(user), conversation) else { return false };
-    context.authenticate(Flag::NONE).is_ok() && context.acct_mgmt(Flag::NONE).is_ok()
+    // Only the password, as swaylock and hyprlock do: an account check that a PAM file leaves out
+    // falls to /etc/pam.d/other, which denies everything and locked the user out of their own session.
+    context.authenticate(Flag::NONE).is_ok()
 }
 
 fn long_date(now: &glib::DateTime) -> String {

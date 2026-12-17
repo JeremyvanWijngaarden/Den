@@ -38,35 +38,33 @@ window.den .workspaces > button.ws { background-color: rgba(255, 255, 255, 0.45)
 window.den .workspaces > button.ws-empty { background-color: rgba(255, 255, 255, 0.2); }
 
 /* ---- dock ---- */
+/* Glass, as in the design. shortcut: no backdrop blur (GTK can't blur what's behind a surface); upgrade when Den blurs layers. */
 .dock {
-  padding: 8px 10px 10px;
-  border-radius: 24px;
-  background-color: rgba(26, 36, 33, 0.5);
-  border: 1px solid rgba(255, 255, 255, 0.14);
+  padding: 6px 6px 3px;
+  border-radius: 20px;
+  background-color: rgba(34, 44, 41, 0.38);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12), 0 10px 30px rgba(0, 0, 0, 0.3);
 }
+/* Glossy tiles: each one's gradient and sheen come from DOCK_APPS (load_css). */
 window.den .tile, .calendar {
   min-width: 54px;
   min-height: 54px;
-  border-radius: 14px;
-  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.3);
+  padding: 0;
+  border: none;
+  border-radius: 13px;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.35), inset 0 -1px 0 rgba(0, 0, 0, 0.25), 0 3px 8px rgba(0, 0, 0, 0.35);
 }
-window.den .tile:hover { filter: brightness(1.15); }
-window.den .tile-dark { border: 1px solid rgba(255, 255, 255, 0.18); }
-window.den .tile-place { background-color: rgba(255, 255, 255, 0.12); box-shadow: none; }
+window.den .tile:hover { filter: brightness(1.12); }
+window.den .tile-place { background: none; box-shadow: none; }
+window.den .term { margin: 5px; padding: 7px 0 0 7px; border-radius: 7px; background-color: #0b0f0e; border: 1px solid rgba(255, 255, 255, 0.12); }
+.term-prompt { font-family: "JetBrains Mono", monospace; font-size: 15px; font-weight: 700; color: #6fbf9a; }
 .dock-dot { min-width: 4px; min-height: 4px; border-radius: 2px; }
-.dock-dot.running { background-color: #ecefed; }
-.dock-sep { min-width: 1px; min-height: 46px; margin: 0 4px; background-color: rgba(255, 255, 255, 0.2); }
-.calendar { background-color: #f4f6f5; }
-.cal-month {
-  padding: 3px 0 2px;
-  border-radius: 14px 14px 0 0;
-  background-color: #c8423b;
-  color: #ffffff;
-  font-size: 10px;
-  font-weight: 700;
-  letter-spacing: 0.06em;
-}
-.cal-day { font-size: 25px; font-weight: 600; color: #1d2321; }
+.dock-dot.running { background-color: rgba(236, 239, 237, 0.9); }
+.dock-sep { min-width: 1px; min-height: 44px; margin: 5px 5px 0; background-color: rgba(255, 255, 255, 0.22); }
+.calendar { background-image: linear-gradient(180deg, #ffffff, #e8ecea); }
+.cal-month { padding-top: 6px; color: #d23d34; font-size: 9px; font-weight: 700; letter-spacing: 0.08em; }
+.cal-day { margin-top: -2px; font-size: 27px; font-weight: 500; color: #1d2321; }
 
 /* ---- control center ---- */
 .cc {
@@ -213,3 +211,41 @@ window.den .note.banner { min-width: 330px; background-color: rgba(30, 38, 36, 0
 .note-body { font-size: 12px; color: #d4dad7; }
 window.den .note-close { min-width: 18px; min-height: 18px; padding: 0; border-radius: 9px; background: none; box-shadow: none; color: #b3bbb7; opacity: 0; }
 window.den .note:hover .note-close, window.den .note-close:focus-visible { opacity: 1; background-color: rgba(255, 255, 255, 0.12); }
+
+/* ---- OSD ---- */
+window.den .osd { padding: 28px 22px 24px; border-radius: 28px; background-color: rgba(30, 38, 36, 0.92); border: 1px solid rgba(255, 255, 255, 0.14); color: #ecefed; }
+window.den .osd > image { margin-bottom: 14px; }
+.osd-name { font-size: 13px; font-weight: 600; margin-bottom: 22px; }
+.osd-seg { min-height: 8px; border-radius: 2px; }
+.osd-seg.on { background-color: #6fbf9a; }
+.osd-seg.off { background-color: rgba(255, 255, 255, 0.16); }
+
+/* ---- app launcher ---- */
+/* shortcut: no backdrop blur (GTK can't blur what's behind a surface); a darker scrim stands in until Den blurs layers. */
+window.den .apps { background-color: rgba(8, 18, 16, 0.78); color: #ecefed; }
+.apps-search { padding: 0 12px; border-radius: 10px; background-color: rgba(255, 255, 255, 0.14); border: 1px solid rgba(255, 255, 255, 0.16); color: #c3cbc7; }
+.apps-search text { font-size: 14px; color: #ecefed; background: none; }
+window.den button.app-icon { padding: 10px 4px 0; border: 0; border-radius: 18px; background: none; box-shadow: none; color: #ecefed; }
+window.den button.app-icon:focus-visible { background-color: rgba(255, 255, 255, 0.1); outline: 2px solid #6fbf9a; }
+.app-label { font-size: 13px; font-weight: 500; text-shadow: 0 1px 3px rgba(0, 0, 0, 0.5); }
+window.den .apps-arrow { min-width: 44px; min-height: 44px; padding: 0; border-radius: 22px; background-color: rgba(255, 255, 255, 0.1); box-shadow: none; }
+window.den .apps-arrow:hover { background-color: rgba(255, 255, 255, 0.18); }
+window.den .apps-dot-btn { min-width: 22px; min-height: 22px; padding: 0; background: none; box-shadow: none; }
+.apps-dot { min-width: 8px; min-height: 8px; border-radius: 4px; transition: background-color 200ms ease-out; }
+.apps-dot.on { background-color: #ecefed; }
+.apps-dot.off { background-color: rgba(255, 255, 255, 0.35); }
+.apps-empty { font-size: 15px; color: #c3cbc7; }
+window.den .tile-apps { background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.14), rgba(255, 255, 255, 0) 50%), linear-gradient(180deg, #4a5350, #262c2a); }
+window.den .tile-apps.on { box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.35), inset 0 -1px 0 rgba(0, 0, 0, 0.25), 0 0 0 2px #6fbf9a; }
+/* The grid's scroller never scrolls (pages slide instead); keep its hidden scrollbars at zero size. */
+window.den .apps scrollbar, window.den .apps scrollbar slider { min-width: 0; min-height: 0; margin: 0; padding: 0; border: 0; }
+
+/* ---- screenshot tool ---- */
+.shot-hint { margin-top: 64px; padding: 10px 18px; border-radius: 999px; background-color: rgba(30, 38, 36, 0.92); border: 1px solid rgba(255, 255, 255, 0.14); color: #ecefed; font-size: 13px; font-weight: 500; }
+
+/* ---- tray ---- */
+window.den .tray-item { min-width: 28px; min-height: 26px; padding: 0; border-radius: 6px; background: none; }
+window.den .tray-item:hover, window.den .tray-chevron:hover { background-color: rgba(255, 255, 255, 0.12); }
+window.den .tray-chevron { min-width: 22px; min-height: 26px; padding: 0; border-radius: 6px; background: none; }
+.tray-badge { min-width: 6px; min-height: 6px; margin: 4px 5px 0 0; border-radius: 3px; background-color: #e8604f; box-shadow: 0 0 0 1.5px rgba(8, 18, 16, 0.9); }
+.tray-sep { min-width: 1px; min-height: 14px; margin: 0 4px; background-color: rgba(255, 255, 255, 0.22); }

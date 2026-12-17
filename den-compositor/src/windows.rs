@@ -70,7 +70,7 @@ fn resized(start: Size<i32, Logical>, edges: u32, delta: Point<f64, Logical>) ->
 }
 
 impl Den {
-    fn focus_top(&mut self) {
+    pub fn focus_top(&mut self) {
         let top = self.space.elements().last().cloned();
         self.focus(top.as_ref());
     }
