@@ -1,0 +1,128 @@
+/* Den "Pine" theme for the settings app, taken from the design canvas (Apps › Instellingen). */
+
+window.settings {
+  background-color: #1a1e1d;
+  color: #ecefed;
+  font-size: 13px;
+  border-radius: 14px;
+}
+window.settings.csd { border-radius: 14px; outline: 1px solid rgba(255, 255, 255, 0.1); outline-offset: -1px; }
+
+window.settings .titlebar { min-height: 0; }
+
+window.settings button {
+  background: none;
+  border: none;
+  box-shadow: none;
+  min-width: 0;
+  min-height: 0;
+  padding: 0;
+  color: #ecefed;
+}
+window.settings scrolledwindow, window.settings stack { background: none; }
+
+/* ---- sidebar ---- */
+.sidebar {
+  padding: 14px 10px;
+  background-color: #262c2a;
+  border-right: 1px solid rgba(255, 255, 255, 0.06);
+  border-radius: 14px 0 0 14px;
+}
+.lights { padding: 2px 6px 6px; }
+window.settings .light { min-width: 12px; min-height: 12px; border-radius: 6px; }
+window.settings .light.close { background-color: #ff5f57; }
+window.settings .light.minimize { background-color: #febc2e; }
+window.settings .light.maximize { background-color: #28c840; }
+
+window.settings entry.search-box {
+  min-height: 30px;
+  padding: 0 10px;
+  border: none;
+  border-radius: 8px;
+  box-shadow: none;
+  outline: none;
+  background-color: rgba(255, 255, 255, 0.07);
+  color: #ecefed;
+}
+window.settings entry.search-box image { color: #a2aaa6; }
+window.settings entry.search-box text placeholder { color: #8f9894; }
+
+window.settings .account { padding: 8px; border-radius: 10px; }
+window.settings .account:hover, window.settings .nav-item:hover { background-color: rgba(255, 255, 255, 0.06); }
+.avatar { min-width: 36px; min-height: 36px; border-radius: 18px; color: #0d211d; font-size: 16px; font-weight: 700; }
+.account-name { font-weight: 600; }
+.muted-small { font-size: 11px; color: #a2aaa6; }
+.muted { color: #a2aaa6; }
+
+window.settings .nav-item { min-height: 28px; padding: 0 8px; border-radius: 7px; color: #e6eae8; }
+.tile { min-width: 20px; min-height: 20px; border-radius: 5px; }
+
+/* ---- main pane ---- */
+.header { min-height: 52px; padding: 0 20px; border-bottom: 1px solid rgba(255, 255, 255, 0.06); }
+window.settings .nav-btn { min-width: 28px; min-height: 28px; border-radius: 6px; }
+window.settings .nav-btn:hover { background-color: rgba(255, 255, 255, 0.08); }
+window.settings .nav-btn:disabled { opacity: 0.45; }
+.page-title { margin-left: 4px; font-size: 15px; font-weight: 700; }
+
+.content { padding: 20px 28px; }
+.card { border-radius: 12px; background-color: #232927; border: 1px solid rgba(255, 255, 255, 0.06); }
+.card-pad { padding: 16px; }
+.section-title { font-weight: 600; }
+.row-label { font-weight: 500; }
+.row, .row-divided { min-height: 44px; padding: 0 16px; }
+.row-divided { border-top: 1px solid rgba(255, 255, 255, 0.06); }
+.row-tall { min-height: 52px; padding: 0 16px; }
+
+/* theme previews */
+.preview { border: 3px solid rgba(255, 255, 255, 0.1); border-radius: 9px; }
+.preview > fixed > box { border-radius: 2px; }
+.theme-label { font-size: 12px; }
+.theme.selected .theme-label { font-weight: 600; }
+
+/* accent swatches */
+window.settings .swatch { min-width: 18px; min-height: 18px; border-radius: 11px; border: 2px solid transparent; box-shadow: inset 0 0 0 2px #232927; }
+
+/* switches */
+window.settings switch {
+  min-width: 38px;
+  min-height: 22px;
+  padding: 0;
+  border: none;
+  border-radius: 11px;
+  outline: none;
+  box-shadow: none;
+  background-color: rgba(255, 255, 255, 0.18);
+}
+window.settings switch image { opacity: 0; }
+window.settings switch slider {
+  min-width: 18px;
+  min-height: 18px;
+  margin: 2px;
+  border: none;
+  border-radius: 9px;
+  background-color: #ffffff;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+}
+
+/* font picker */
+window.settings dropdown > button {
+  min-height: 26px;
+  padding: 0 8px 0 10px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 6px;
+  background-color: rgba(255, 255, 255, 0.07);
+}
+
+/* corner rounding slider */
+window.settings scale.corners { padding: 7px 0; }
+window.settings scale.corners trough { min-height: 4px; border: none; border-radius: 2px; background-color: rgba(255, 255, 255, 0.16); }
+window.settings scale.corners trough highlight { min-height: 4px; margin: 0; border: none; border-radius: 2px; background-image: none; }
+window.settings scale.corners slider {
+  min-width: 18px;
+  min-height: 18px;
+  margin: -7px;
+  border: none;
+  border-radius: 9px;
+  background-color: #ffffff;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+}
