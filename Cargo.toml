@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["den-shell", "den-compositor"]
+members = ["den-shell", "den-compositor", "den-ipc"]
 
 [workspace.package]
 version = "0.1.0"

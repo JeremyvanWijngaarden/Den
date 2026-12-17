@@ -20,6 +20,8 @@ use crate::{
 enum Action {
     Spawn(&'static str),
     CloseFocused,
+    Workspace(usize),
+    MoveTo(usize),
     Quit,
 }
 
@@ -35,6 +37,12 @@ impl Den {
                     if !(pressed && mods.logo) {
                         return FilterResult::Forward;
                     }
+                    // Digits by their unshifted key, so Super+Shift+1 still reads as 1.
+                    let raw = key.raw_syms().first().map_or(0, |k| k.raw());
+                    if (keysyms::KEY_1..keysyms::KEY_1 + crate::state::WORKSPACES as u32).contains(&raw) {
+                        let n = (raw - keysyms::KEY_1) as usize;
+                        return FilterResult::Intercept(if mods.shift { Action::MoveTo(n) } else { Action::Workspace(n) });
+                    }
                     match key.modified_sym().raw() {
                         keysyms::KEY_Return => FilterResult::Intercept(Action::Spawn("kitty")),
                         keysyms::KEY_q => FilterResult::Intercept(Action::CloseFocused),
@@ -43,7 +51,13 @@ impl Den {
                     }
                 });
                 match action {
-                    Some(Action::Spawn(cmd)) => crate::spawn(cmd, &self.socket_name),
+                    Some(Action::Spawn(cmd)) => self.spawn(cmd),
+                    Some(Action::Workspace(n)) => self.switch_workspace(n),
+                    Some(Action::MoveTo(n)) => {
+                        if let Some(w) = keyboard.current_focus().and_then(|s| self.window_for(&s)) {
+                            self.move_to_workspace(&w, n);
+                        }
+                    }
                     Some(Action::CloseFocused) => {
                         if let Some(w) = keyboard.current_focus().and_then(|s| self.window_for(&s)) {
                             w.toplevel().expect("wayland window").send_close();

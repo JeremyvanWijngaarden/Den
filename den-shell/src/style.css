@@ -32,10 +32,10 @@ window.den button {
 .clock { padding: 0 6px 0 8px; font-weight: 500; font-feature-settings: "tnum"; }
 
 .workspaces { padding: 3px; border-radius: 8px; background-color: rgba(255, 255, 255, 0.08); }
-.workspaces > box { min-width: 8px; min-height: 8px; border-radius: 4px; }
-.ws-active { min-width: 22px; background-color: #6fbf9a; }
-.ws { background-color: rgba(255, 255, 255, 0.45); }
-.ws-empty { background-color: rgba(255, 255, 255, 0.2); }
+window.den .workspaces > button { min-width: 8px; min-height: 8px; border-radius: 4px; transition: min-width 150ms; }
+window.den .workspaces > button.ws-active { min-width: 22px; background-color: #6fbf9a; }
+window.den .workspaces > button.ws { background-color: rgba(255, 255, 255, 0.45); }
+window.den .workspaces > button.ws-empty { background-color: rgba(255, 255, 255, 0.2); }
 
 /* ---- dock ---- */
 .dock {
@@ -53,7 +53,8 @@ window.den .tile, .calendar {
 window.den .tile:hover { filter: brightness(1.15); }
 window.den .tile-dark { border: 1px solid rgba(255, 255, 255, 0.18); }
 window.den .tile-place { background-color: rgba(255, 255, 255, 0.12); box-shadow: none; }
-.dock-dot { min-height: 4px; }
+.dock-dot { min-width: 4px; min-height: 4px; border-radius: 2px; }
+.dock-dot.running { background-color: #ecefed; }
 .dock-sep { min-width: 1px; min-height: 46px; margin: 0 4px; background-color: rgba(255, 255, 255, 0.2); }
 .calendar { background-color: #f4f6f5; }
 .cal-month {

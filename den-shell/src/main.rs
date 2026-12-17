@@ -2,8 +2,13 @@
 
 use gtk::prelude::*;
 use gtk::{glib, Align, Orientation};
+use den_ipc::{Command as DenCommand, State};
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
+use std::cell::RefCell;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
 use std::process::Command;
+use std::rc::Rc;
 
 const ACCENT: &str = "#6fbf9a";
 const FG: &str = "#ecefed";
@@ -18,17 +23,18 @@ const SWITCHES: &str = "M7 4h10a3 3 0 0 1 0 6H7a3 3 0 0 1 0-6M7 14h10a3 3 0 0 1 
 const SUN: &str = "M12 8a4 4 0 1 0 0 8a4 4 0 1 0 0-8M12 2.5v2M12 19.5v2M2.5 12h2M19.5 12h2M5.3 5.3l1.4 1.4M17.3 17.3l1.4 1.4M5.3 18.7l1.4-1.4M17.3 6.7l1.4-1.4";
 const MUSIC: &str = "M9 18V6l10-2v12M9 18a2.5 2.5 0 1 1-5 0a2.5 2.5 0 1 1 5 0M19 16a2.5 2.5 0 1 1-5 0a2.5 2.5 0 1 1 5 0";
 
-/// Dock apps: (label, tile colour, icon colour, icon path, command). The calendar tile sits after the first five.
-const DOCK_APPS: &[(&str, &str, &str, &str, &str)] = &[
-    ("Bestanden", "#3c7fbf", WHITE, "M3 7.5A1.5 1.5 0 0 1 4.5 6H9l2 2h8.5A1.5 1.5 0 0 1 21 9.5v8A1.5 1.5 0 0 1 19.5 19h-15A1.5 1.5 0 0 1 3 17.5z", "xdg-open ~"),
-    ("Terminal", "#151a19", ACCENT, "M5 8l4 4-4 4M12 16h7", "kitty"),
-    ("Browser", "#c25a26", WHITE, "M12 3a9 9 0 1 0 0 18a9 9 0 1 0 0-18M3 12h18M12 3c2.5 2.7 3.8 5.7 3.8 9s-1.3 6.3-3.8 9c-2.5-2.7-3.8-5.7-3.8-9S9.5 5.7 12 3", "xdg-open https://"),
-    ("Mail", "#2f78b5", WHITE, "M4 6h16v12H4zM4 7l8 6 8-6", "xdg-open mailto:"),
-    ("Berichten", "#2e8a5e", WHITE, "M5 5h14v10H9l-4 4z", ""),
-    ("Muziek", "#b8304f", WHITE, MUSIC, ""),
-    ("Foto\u{2019}s", "#7a5bb5", WHITE, "M4 5h16v14H4zM4 16l5-5 4 4 3-3 4 4M15.5 9.5h.01", "xdg-open ~/Pictures"),
-    ("Code", "#2f4f9e", WHITE, "M8 8l-4 4 4 4M16 8l4 4-4 4M13.5 6l-3 12", ""),
-    ("Instellingen", "#5b6461", WHITE, "M4 7h9M17 7h3M15 5a2 2 0 1 0 0 4a2 2 0 1 0 0-4M4 17h3M11 17h9M9 15a2 2 0 1 0 0 4a2 2 0 1 0 0-4", "systemsettings"),
+/// Dock apps: (label, tile colour, icon colour, icon path, command, Wayland app_id). The calendar tile sits after the first five.
+/// The app_id links a tile to its windows; Foto's opens a folder in Dolphin, so it has none of its own.
+const DOCK_APPS: &[(&str, &str, &str, &str, &str, &str)] = &[
+    ("Bestanden", "#3c7fbf", WHITE, "M3 7.5A1.5 1.5 0 0 1 4.5 6H9l2 2h8.5A1.5 1.5 0 0 1 21 9.5v8A1.5 1.5 0 0 1 19.5 19h-15A1.5 1.5 0 0 1 3 17.5z", "xdg-open ~", "org.kde.dolphin"),
+    ("Terminal", "#151a19", ACCENT, "M5 8l4 4-4 4M12 16h7", "kitty", "kitty"),
+    ("Browser", "#c25a26", WHITE, "M12 3a9 9 0 1 0 0 18a9 9 0 1 0 0-18M3 12h18M12 3c2.5 2.7 3.8 5.7 3.8 9s-1.3 6.3-3.8 9c-2.5-2.7-3.8-5.7-3.8-9S9.5 5.7 12 3", "xdg-open https://", "google-chrome"),
+    ("Mail", "#2f78b5", WHITE, "M4 6h16v12H4zM4 7l8 6 8-6", "xdg-open mailto:", "thunderbird"),
+    ("Berichten", "#2e8a5e", WHITE, "M5 5h14v10H9l-4 4z", "", ""),
+    ("Muziek", "#b8304f", WHITE, MUSIC, "", ""),
+    ("Foto\u{2019}s", "#7a5bb5", WHITE, "M4 5h16v14H4zM4 16l5-5 4 4 3-3 4 4M15.5 9.5h.01", "xdg-open ~/Pictures", ""),
+    ("Code", "#2f4f9e", WHITE, "M8 8l-4 4 4 4M16 8l4 4-4 4M13.5 6l-3 12", "", ""),
+    ("Instellingen", "#5b6461", WHITE, "M4 7h9M17 7h3M15 5a2 2 0 1 0 0 4a2 2 0 1 0 0-4M4 17h3M11 17h9M9 15a2 2 0 1 0 0 4a2 2 0 1 0 0-4", "systemsettings", "systemsettings"),
 ];
 const DOCK_PLACES: &[(&str, &str, &str)] = &[
     ("Downloads", "M12 4v11M7 10l5 5 5-5M5 20h14", "xdg-open ~/Downloads"),
@@ -43,9 +49,10 @@ fn main() -> glib::ExitCode {
     app.connect_activate(|app| {
         if app.windows().is_empty() {
             load_css();
+            let hub = Hub::connect();
             let cc = control_center(app);
-            bar(app, &cc);
-            dock(app);
+            bar(app, &cc, &hub);
+            dock(app, &hub);
         }
     });
     app.run()
@@ -63,6 +70,82 @@ fn load_css() {
         &provider,
         gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
     );
+}
+
+// ---------- compositor link ----------
+
+/// Live window/workspace state from den-compositor over `$DEN_SOCKET`. Without it (e.g. on
+/// another compositor) the shell still runs and shows the design's static defaults.
+#[derive(Default)]
+struct Hub {
+    state: RefCell<State>,
+    writer: RefCell<Option<UnixStream>>,
+    listeners: RefCell<Vec<Box<dyn Fn(&State)>>>,
+}
+
+impl Hub {
+    fn connect() -> Rc<Self> {
+        let hub = Rc::new(Hub::default());
+        let Some(path) = std::env::var_os(den_ipc::SOCKET_ENV) else { return hub };
+        let (stream, reader) = match UnixStream::connect(&path).and_then(|s| Ok((s.try_clone()?, s))) {
+            Ok(pair) => pair,
+            Err(e) => {
+                eprintln!("den-shell: no compositor link: {e}");
+                return hub;
+            }
+        };
+        *hub.writer.borrow_mut() = Some(stream);
+        let (tx, rx) = async_channel::unbounded();
+        std::thread::spawn(move || {
+            for line in BufReader::new(reader).lines() {
+                let Ok(line) = line else { break };
+                match serde_json::from_str::<State>(&line) {
+                    Ok(state) => {
+                        if tx.send_blocking(state).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => eprintln!("den-shell: bad state line: {e}"),
+                }
+            }
+        });
+        let h = hub.clone();
+        glib::spawn_future_local(async move {
+            while let Ok(state) = rx.recv().await {
+                for f in h.listeners.borrow().iter() {
+                    f(&state);
+                }
+                *h.state.borrow_mut() = state;
+            }
+        });
+        hub
+    }
+
+    fn on_change(&self, f: impl Fn(&State) + 'static) {
+        self.listeners.borrow_mut().push(Box::new(f));
+    }
+
+    /// Sends a command; false when there is no compositor link.
+    fn send(&self, cmd: DenCommand) -> bool {
+        let mut writer = self.writer.borrow_mut();
+        let Some(stream) = writer.as_mut() else { return false };
+        let line = serde_json::to_string(&cmd).expect("command serializes") + "\n";
+        if stream.write_all(line.as_bytes()).is_err() {
+            *writer = None;
+            return false;
+        }
+        true
+    }
+}
+
+/// Name shown in the bar for a window: the dock label if we know the app, else the app_id's last part.
+fn app_label(app_id: &str) -> String {
+    if let Some((label, ..)) = DOCK_APPS.iter().find(|a| !a.5.is_empty() && a.5 == app_id) {
+        return label.to_string();
+    }
+    let last = app_id.rsplit('.').next().unwrap_or_default();
+    let mut chars = last.chars();
+    chars.next().map_or_else(|| "Den".to_owned(), |c| c.to_uppercase().chain(chars).collect())
 }
 
 // ---------- small helpers ----------
@@ -136,27 +219,49 @@ fn layer_window(app: &gtk::Application, namespace: &str, layer: Layer, anchors: 
 
 // ---------- top bar ----------
 
-fn bar(app: &gtk::Application, cc: &gtk::ApplicationWindow) {
+fn bar(app: &gtk::Application, cc: &gtk::ApplicationWindow, hub: &Rc<Hub>) {
     let win = layer_window(app, "den-bar", Layer::Top, &[Edge::Top, Edge::Left, Edge::Right]);
     win.auto_exclusive_zone_enable();
 
     let menu = hbox(4, "");
     menu.append(&button(&svg(LOGO, ACCENT, 16), "Systeemmenu", "bar-btn"));
-    // shortcut: static app name, until the compositor reports the focused window.
-    menu.append(&label("Den", "app-name"));
+    let app_name = label("Den", "app-name");
+    menu.append(&app_name);
     for item in ["Shell", "Wijzig", "Weergave", "Venster", "Help"] {
         menu.append(&label(item, "menu-item"));
     }
 
     let status = hbox(6, "");
-    // shortcut: workspace dots are static until the compositor has an IPC for them.
     let workspaces = hbox(4, "workspaces");
     workspaces.set_valign(Align::Center);
     workspaces.set_margin_end(8);
-    for class in ["ws-active", "ws", "ws", "ws-empty"] {
-        workspaces.append(&hbox(0, class));
-    }
+    let dots: Vec<gtk::Button> = ["ws-active", "ws", "ws", "ws-empty"]
+        .iter()
+        .enumerate()
+        .map(|(i, class)| {
+            let b = button(&hbox(0, ""), &format!("Werkruimte {}", i + 1), class);
+            let hub = hub.clone();
+            b.connect_clicked(move |_| {
+                hub.send(DenCommand::Workspace(i));
+            });
+            workspaces.append(&b);
+            b
+        })
+        .collect();
     status.append(&workspaces);
+    hub.on_change(move |state| {
+        for (i, dot) in dots.iter().enumerate() {
+            let class = if i == state.active {
+                "ws-active"
+            } else if state.windows.iter().any(|w| w.workspace == i) {
+                "ws"
+            } else {
+                "ws-empty"
+            };
+            dot.set_css_classes(&[class]);
+        }
+        app_name.set_text(&state.focused().map_or_else(|| "Den".to_owned(), |w| app_label(&w.app_id)));
+    });
 
     let cc_btn = button(&icon(SWITCHES, FG, 16), "Bedieningspaneel", "bar-btn");
     for (name, d) in [("Wifi", WIFI), ("Geluid", SPEAKER)] {
@@ -209,22 +314,42 @@ fn tick(f: impl Fn(&glib::DateTime) + 'static) {
 
 // ---------- dock ----------
 
-fn dock(app: &gtk::Application) {
+fn dock(app: &gtk::Application, hub: &Rc<Hub>) {
     let win = layer_window(app, "den-dock", Layer::Top, &[Edge::Bottom]);
     win.set_margin(Edge::Bottom, 10);
 
     let row = hbox(8, "dock");
-    for (i, (name, _, fg, d, cmd)) in DOCK_APPS.iter().enumerate() {
+    for (i, (name, _, fg, d, cmd, app_id)) in DOCK_APPS.iter().enumerate() {
         if i == 5 {
-            row.append(&dock_slot(&calendar_tile()));
+            row.append(&dock_slot(&calendar_tile()).0);
         }
         let b = button(&icon(d, fg, 28), name, "tile");
         b.add_css_class(&format!("tile-{i}"));
         if *fg != WHITE {
             b.add_css_class("tile-dark"); // the near-black terminal tile needs an outline
         }
-        b.connect_clicked(move |_| run(cmd));
-        row.append(&dock_slot(&b));
+        let h = hub.clone();
+        b.connect_clicked(move |_| {
+            // A running app comes forward (cycling through its windows); otherwise start it.
+            let target = {
+                let state = h.state.borrow();
+                let mine: Vec<_> = state.windows.iter().filter(|w| !app_id.is_empty() && w.app_id == *app_id).collect();
+                let next = mine.iter().position(|w| w.focused).map_or(0, |i| (i + 1) % mine.len().max(1));
+                mine.get(next).map(|w| w.id)
+            };
+            if !target.is_some_and(|id| h.send(DenCommand::Focus(id))) {
+                run(cmd);
+            }
+        });
+        let (slot, dot) = dock_slot(&b);
+        hub.on_change(move |state| {
+            if !app_id.is_empty() && state.windows.iter().any(|w| w.app_id == *app_id) {
+                dot.add_css_class("running");
+            } else {
+                dot.remove_css_class("running");
+            }
+        });
+        row.append(&slot);
     }
     let sep = hbox(0, "dock-sep");
     sep.set_valign(Align::Start);
@@ -233,19 +358,20 @@ fn dock(app: &gtk::Application) {
         let b = button(&icon(d, FG, 28), name, "tile");
         b.add_css_class("tile-place");
         b.connect_clicked(move |_| run(cmd));
-        row.append(&dock_slot(&b));
+        row.append(&dock_slot(&b).0);
     }
     win.set_child(Some(&row));
     win.present();
 }
 
-/// A tile with the 4px row under it where the design puts the running-app dot.
-fn dock_slot(tile: &impl IsA<gtk::Widget>) -> gtk::Box {
-    // shortcut: no running dots yet; they need foreign-toplevel info from the compositor.
+/// A tile with the running-app dot under it; returns the slot and the dot.
+fn dock_slot(tile: &impl IsA<gtk::Widget>) -> (gtk::Box, gtk::Box) {
     let slot = vbox(4, "");
+    let dot = hbox(0, "dock-dot");
+    dot.set_halign(Align::Center);
     slot.append(tile);
-    slot.append(&hbox(0, "dock-dot"));
-    slot
+    slot.append(&dot);
+    (slot, dot)
 }
 
 fn calendar_tile() -> gtk::Box {
@@ -453,5 +579,14 @@ mod tests {
         assert_eq!(parse_wpctl("Volume: 0.35"), Some(35.0));
         assert_eq!(parse_wpctl("Volume: 0.50 [MUTED]"), Some(50.0));
         assert_eq!(parse_wpctl("garbage"), None);
+    }
+
+    #[test]
+    fn app_labels() {
+        assert_eq!(app_label("kitty"), "Terminal");
+        assert_eq!(app_label("org.kde.dolphin"), "Bestanden");
+        assert_eq!(app_label("org.gnome.Calculator"), "Calculator");
+        assert_eq!(app_label("firefox"), "Firefox");
+        assert_eq!(app_label(""), "Den");
     }
 }

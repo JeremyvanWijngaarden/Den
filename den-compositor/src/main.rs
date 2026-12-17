@@ -1,10 +1,12 @@
 //! Den compositor. Runs nested in a window on your current desktop for now.
 //!
 //! `den-compositor -c den-shell` starts the shell inside it.
-//! Keys: Super+Return terminal, Super+Q close window, Super+Escape quit.
+//! Keys: Super+Return terminal, Super+Q close window, Super+1..4 workspace,
+//! Super+Shift+1..4 move window there, Super+Escape quit.
 
 mod deco;
 mod input;
+mod ipc;
 mod render;
 mod state;
 
@@ -18,27 +20,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut event_loop: EventLoop<state::Den> = EventLoop::try_new()?;
     let mut state = state::Den::new(&mut event_loop, Display::new()?);
     render::init_winit(&mut event_loop, &mut state)?;
+    if let Err(e) = ipc::listen(&event_loop, &mut state) {
+        tracing::warn!("no IPC socket, the shell will show static state: {e}");
+    }
     tracing::info!("listening on WAYLAND_DISPLAY={}", state.socket_name.to_string_lossy());
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let [flag, cmd] = args.as_slice() {
         if flag == "-c" || flag == "--command" {
-            spawn(cmd, &state.socket_name);
+            state.spawn(cmd);
         }
     }
 
     event_loop.run(None, &mut state, |state| {
+        ipc::broadcast(state);
         let _ = state.display_handle.flush_clients();
     })?;
-    Ok(())
-}
-
-/// Starts a client on our socket and reaps it when it exits.
-pub fn spawn(cmd: &str, socket: &std::ffi::OsStr) {
-    match std::process::Command::new("sh").arg("-c").arg(cmd).env("WAYLAND_DISPLAY", socket).spawn() {
-        Ok(mut child) => {
-            std::thread::spawn(move || child.wait());
-        }
-        Err(e) => tracing::warn!("could not start {cmd}: {e}"),
+    if let Some(path) = &state.ipc.path {
+        let _ = std::fs::remove_file(path);
     }
+    Ok(())
 }

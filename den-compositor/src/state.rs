@@ -1,6 +1,12 @@
 //! Compositor state and the Wayland protocol handlers.
 
-use std::{ffi::OsString, sync::Arc};
+use std::{
+    ffi::OsString,
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        Arc,
+    },
+};
 
 use smithay::{
     delegate_compositor, delegate_data_device, delegate_dmabuf, delegate_layer_shell, delegate_output, delegate_seat,
@@ -45,6 +51,8 @@ use smithay::{
 
 use crate::deco::{self, TITLE_H};
 
+pub const WORKSPACES: usize = 4;
+
 pub struct Den {
     pub start_time: std::time::Instant,
     pub socket_name: OsString,
@@ -55,6 +63,11 @@ pub struct Den {
     pub seat: Seat<Self>,
     /// Window being dragged, and where the pointer grabbed it relative to its origin.
     pub moving: Option<(Window, Point<f64, Logical>)>,
+    /// Active workspace; its windows are mapped in `space`.
+    pub workspace: usize,
+    /// Windows on other workspaces, with their workspace and position.
+    pub hidden: Vec<(Window, usize, Point<i32, Logical>)>,
+    pub ipc: crate::ipc::Ipc,
 
     pub compositor_state: CompositorState,
     pub xdg_shell_state: XdgShellState,
@@ -102,6 +115,9 @@ impl Den {
             popups: PopupManager::default(),
             seat,
             moving: None,
+            workspace: 0,
+            hidden: Vec::new(),
+            ipc: Default::default(),
             compositor_state: CompositorState::new::<Self>(&dh),
             xdg_shell_state: XdgShellState::new::<Self>(&dh),
             _xdg_decoration_state: XdgDecorationState::new::<Self>(&dh),
@@ -119,8 +135,75 @@ impl Den {
         self.space.outputs().next().expect("an output").clone()
     }
 
+    /// The window (on any workspace) whose toplevel is `surface`.
     pub fn window_for(&self, surface: &WlSurface) -> Option<Window> {
-        self.space.elements().find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == surface)).cloned()
+        let is = |w: &Window| w.toplevel().is_some_and(|t| t.wl_surface() == surface);
+        self.space.elements().find(|w| is(w)).or_else(|| self.hidden.iter().map(|(w, ..)| w).find(|w| is(w))).cloned()
+    }
+
+    /// Starts a client on our sockets; the thread reaps it when it exits.
+    pub fn spawn(&self, cmd: &str) {
+        let mut command = std::process::Command::new("sh");
+        command.arg("-c").arg(cmd).env("WAYLAND_DISPLAY", &self.socket_name);
+        if let Some(path) = &self.ipc.path {
+            command.env(den_ipc::SOCKET_ENV, path);
+        }
+        match command.spawn() {
+            Ok(mut child) => {
+                std::thread::spawn(move || child.wait());
+            }
+            Err(e) => tracing::warn!("could not start {cmd}: {e}"),
+        }
+    }
+
+    pub fn run_command(&mut self, cmd: den_ipc::Command) {
+        match cmd {
+            den_ipc::Command::Focus(id) => self.activate(id),
+            den_ipc::Command::Workspace(n) => self.switch_workspace(n),
+        }
+    }
+
+    /// Hides the current workspace's windows and shows workspace `n`'s, keeping their stacking.
+    pub fn switch_workspace(&mut self, n: usize) {
+        if n == self.workspace || n >= WORKSPACES {
+            return;
+        }
+        for w in self.space.elements().cloned().collect::<Vec<_>>() {
+            let loc = self.space.element_location(&w).unwrap_or_default();
+            self.space.unmap_elem(&w);
+            self.hidden.push((w, self.workspace, loc));
+        }
+        self.workspace = n;
+        let (show, keep) = std::mem::take(&mut self.hidden).into_iter().partition::<Vec<_>, _>(|(_, ws, _)| *ws == n);
+        self.hidden = keep;
+        for (w, _, loc) in show {
+            self.space.map_element(w, loc, false);
+        }
+        let top = self.space.elements().last().cloned();
+        self.focus(top.as_ref());
+    }
+
+    pub fn move_to_workspace(&mut self, window: &Window, n: usize) {
+        if n == self.workspace || n >= WORKSPACES {
+            return;
+        }
+        let loc = self.space.element_location(window).unwrap_or_default();
+        self.space.unmap_elem(window);
+        self.hidden.push((window.clone(), n, loc));
+        let top = self.space.elements().last().cloned();
+        self.focus(top.as_ref());
+    }
+
+    /// Brings a window forward by id, switching to its workspace first.
+    pub fn activate(&mut self, id: u32) {
+        let hidden_on = self.hidden.iter().find(|(w, ..)| window_id(w) == id).map(|(_, ws, _)| *ws);
+        if let Some(ws) = hidden_on {
+            self.switch_workspace(ws);
+        }
+        let window = self.space.elements().find(|w| window_id(w) == id).cloned();
+        if let Some(w) = window {
+            self.focus(Some(&w));
+        }
     }
 
     /// Topmost surface under `pos`: overlay/top layers, then windows, then bottom/background layers.
@@ -196,6 +279,15 @@ impl Den {
         target.loc -= window_geo.loc;
         popup.with_pending_state(|s| s.geometry = s.positioner.get_unconstrained_geometry(target));
     }
+}
+
+struct WindowId(u32);
+
+/// Stable id for a window, handed out on first use.
+pub fn window_id(window: &Window) -> u32 {
+    static NEXT: AtomicU32 = AtomicU32::new(1);
+    window.user_data().insert_if_missing(|| WindowId(NEXT.fetch_add(1, Ordering::Relaxed)));
+    window.user_data().get::<WindowId>().expect("window id").0
 }
 
 #[derive(Default)]
