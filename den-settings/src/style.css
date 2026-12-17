@@ -55,7 +55,6 @@ window.settings .account:hover, window.settings .nav-item:hover { background-col
 .muted { color: #a2aaa6; }
 
 window.settings .nav-item { min-height: 28px; padding: 0 8px; border-radius: 7px; color: #e6eae8; }
-.tile { min-width: 20px; min-height: 20px; border-radius: 5px; }
 
 /* ---- main pane ---- */
 .header { min-height: 52px; padding: 0 20px; border-bottom: 1px solid rgba(255, 255, 255, 0.06); }
@@ -113,11 +112,11 @@ window.settings dropdown > button {
   background-color: rgba(255, 255, 255, 0.07);
 }
 
-/* corner rounding slider */
-window.settings scale.corners { padding: 7px 0; }
-window.settings scale.corners trough { min-height: 4px; border: none; border-radius: 2px; background-color: rgba(255, 255, 255, 0.16); }
-window.settings scale.corners trough highlight { min-height: 4px; margin: 0; border: none; border-radius: 2px; background-image: none; }
-window.settings scale.corners slider {
+/* thin sliders */
+window.settings scale.thin { padding: 7px 0; }
+window.settings scale.thin trough { min-height: 4px; border: none; border-radius: 2px; background-color: rgba(255, 255, 255, 0.16); }
+window.settings scale.thin trough highlight { min-height: 4px; margin: 0; border: none; border-radius: 2px; background-image: none; }
+window.settings scale.thin slider {
   min-width: 18px;
   min-height: 18px;
   margin: -7px;
@@ -126,3 +125,35 @@ window.settings scale.corners slider {
   background-color: #ffffff;
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
 }
+
+/* ---- generic pages ---- */
+.hero { min-height: 72px; padding: 0 16px; }
+.hero-title { font-size: 15px; font-weight: 700; }
+.muted-12 { font-size: 12px; color: #a2aaa6; }
+.section-head { min-height: 24px; padding-left: 4px; font-size: 12px; font-weight: 600; color: #a2aaa6; }
+.setting { min-height: 44px; padding: 0 16px; }
+.setting.with-sub { min-height: 54px; }
+.divided { border-top: 1px solid rgba(255, 255, 255, 0.06); }
+.value { color: #a2aaa6; }
+.status { font-size: 12px; color: #a2aaa6; }
+.dot { border-radius: 4px; background-color: rgba(255, 255, 255, 0.3); }
+window.settings .action-row:hover { background-color: rgba(255, 255, 255, 0.04); }
+
+.seg { padding: 2px; border-radius: 7px; background-color: rgba(255, 255, 255, 0.07); }
+window.settings .seg > button { min-height: 24px; padding: 0 12px; border-radius: 5px; color: #a2aaa6; font-size: 12px; font-weight: 500; }
+window.settings .seg > button:checked { background-color: rgba(255, 255, 255, 0.16); color: #ecefed; font-weight: 600; }
+
+.user-row { min-height: 60px; padding: 0 16px; }
+.avatar-lg { min-width: 40px; min-height: 40px; border-radius: 20px; color: #0d211d; font-size: 17px; font-weight: 700; }
+.user-name { font-size: 14px; font-weight: 600; }
+window.settings .pill { min-height: 26px; padding: 0 12px; border: 1px solid rgba(255, 255, 255, 0.12); border-radius: 6px; background-color: rgba(255, 255, 255, 0.07); font-size: 12px; }
+
+.walls { padding: 16px; }
+window.settings .wall { min-height: 82px; border-radius: 9px; border: 3px solid transparent; }
+
+.displays { min-height: 176px; padding: 20px; background-color: #1d2221; border-radius: 12px; }
+.monitor { border-radius: 8px; }
+.monitor.main { padding: 4px; border: 3px solid; background-color: #17352d; }
+.monitor.external { border: 2px solid rgba(255, 255, 255, 0.2); background-color: #24302c; }
+.monitor-bar { border-radius: 2px; background-color: rgba(8, 18, 16, 0.6); }
+.monitor-name { font-size: 12px; font-weight: 600; }

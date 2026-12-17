@@ -30,10 +30,11 @@ use smithay::{
         },
     },
     backend::allocator::dmabuf::Dmabuf,
-    utils::{Logical, Point, Serial, SERIAL_COUNTER},
+    utils::{Logical, Point, Rectangle, Serial, SERIAL_COUNTER},
     wayland::{
         buffer::BufferHandler,
         cursor_shape::CursorShapeManagerState,
+        session_lock::SessionLockManagerState,
         tablet_manager::TabletSeatHandler,
         dmabuf::{DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier},
         compositor::{get_parent, is_sync_subsurface, with_states, CompositorClientState, CompositorHandler, CompositorState},
@@ -77,6 +78,16 @@ pub struct Den {
     pub cursor_status: CursorImageStatus,
     pub cursor_override: Option<CursorIcon>,
     pub ipc: crate::ipc::Ipc,
+    /// Window ids, most recently focused first (Alt+Tab order).
+    pub recent: Vec<u32>,
+    pub switcher: Option<crate::switcher::Switcher>,
+    pub overview: Option<crate::overview::Overview>,
+    /// Some while the session is locked.
+    pub lock: Option<crate::lock::Lock>,
+    /// The seat session when Den runs on a TTY (DRM backend); None when nested.
+    pub session: Option<smithay::backend::session::libseat::LibSeatSession>,
+    /// Layout name shown on the lock screen.
+    pub layout_name: String,
 
     pub compositor_state: CompositorState,
     pub xdg_shell_state: XdgShellState,
@@ -86,9 +97,12 @@ pub struct Den {
     pub shm_state: ShmState,
     pub _output_manager_state: OutputManagerState,
     pub _cursor_shape_state: CursorShapeManagerState,
+    pub session_lock_state: SessionLockManagerState,
     pub seat_state: SeatState<Self>,
     pub data_device_state: DataDeviceState,
     pub dmabuf_state: DmabufState,
+    pub _fractional_scale_state: smithay::wayland::fractional_scale::FractionalScaleManagerState,
+    pub _viewporter_state: smithay::wayland::viewporter::ViewporterState,
 }
 
 impl Den {
@@ -96,7 +110,14 @@ impl Den {
         let dh = display.handle();
         let mut seat_state = SeatState::new();
         let mut seat: Seat<Self> = seat_state.new_wl_seat(&dh, "seat0");
-        seat.add_keyboard(Default::default(), 200, 25).expect("keyboard");
+        let mut layout = crate::keyboard::Layout::load();
+        tracing::info!("keyboard layout {layout:?}");
+        if let Err(e) = seat.add_keyboard(layout.xkb(), 200, 25) {
+            // A typo in keyboard.conf must not leave Den without a keyboard.
+            tracing::warn!("keyboard layout {layout:?} does not load ({e:?}), using US");
+            seat.add_keyboard(Default::default(), 200, 25).expect("keyboard");
+            layout = crate::keyboard::Layout { layout: "us".into(), ..Default::default() };
+        }
         seat.add_pointer();
 
         let listener = ListeningSocketSource::new_auto().expect("wayland socket");
@@ -132,6 +153,16 @@ impl Den {
             cursor_override: None,
             _cursor_shape_state: CursorShapeManagerState::new::<Self>(&dh),
             ipc: Default::default(),
+            recent: Vec::new(),
+            switcher: None,
+            overview: None,
+            lock: None,
+            session: None,
+            layout_name: layout.name(),
+            // Only the lock screen Den starts itself may lock or unlock.
+            session_lock_state: SessionLockManagerState::new::<Self, _>(&dh, |client| {
+                client.get_data::<ClientState>().is_some_and(|c| c.locker)
+            }),
             compositor_state: CompositorState::new::<Self>(&dh),
             xdg_shell_state: XdgShellState::new::<Self>(&dh),
             _xdg_decoration_state: XdgDecorationState::new::<Self>(&dh),
@@ -141,12 +172,38 @@ impl Den {
             seat_state,
             data_device_state: DataDeviceState::new::<Self>(&dh),
             dmabuf_state: DmabufState::new(),
+            _fractional_scale_state: smithay::wayland::fractional_scale::FractionalScaleManagerState::new::<Self>(&dh),
+            _viewporter_state: smithay::wayland::viewporter::ViewporterState::new::<Self>(&dh),
             display_handle: dh,
         }
     }
 
+    /// The primary output: bar, dock, overview and Alt+Tab live here.
     pub fn output(&self) -> Output {
         self.space.outputs().next().expect("an output").clone()
+    }
+
+    pub fn output_at(&self, pos: Point<f64, Logical>) -> Option<Output> {
+        self.space.outputs().find(|o| self.space.output_geometry(o).is_some_and(|g| g.to_f64().contains(pos))).cloned()
+    }
+
+    /// The output showing most of `window` (its centre), else the primary one.
+    pub fn output_for_window(&self, window: &Window) -> Output {
+        let centre = |g: Rectangle<i32, Logical>| g.loc.to_f64() + g.size.to_f64().downscale(2.0).to_point();
+        self.space.element_geometry(window).and_then(|g| self.output_at(centre(g))).unwrap_or_else(|| self.output())
+    }
+
+    /// The output under the pointer, else the primary one.
+    pub fn pointer_output(&self) -> Output {
+        let pos = self.seat.get_pointer().expect("pointer").current_location();
+        self.output_at(pos).unwrap_or_else(|| self.output())
+    }
+
+    /// Room for windows on `output` in global coordinates: the output minus exclusive layers (the bar).
+    pub fn zone(&self, output: &Output) -> Rectangle<i32, Logical> {
+        let mut zone = layer_map_for_output(output).non_exclusive_zone();
+        zone.loc += self.space.output_geometry(output).map(|g| g.loc).unwrap_or_default();
+        zone
     }
 
     /// The window (on any workspace) whose toplevel is `surface`.
@@ -159,6 +216,11 @@ impl Den {
     pub fn spawn(&self, cmd: &str) {
         let mut command = std::process::Command::new("sh");
         command.arg("-c").arg(cmd).env("WAYLAND_DISPLAY", &self.socket_name);
+        // Den's own programs (den-shell, den-settings) sit next to the compositor, installed or not.
+        if let Some(dir) = std::env::current_exe().ok().and_then(|p| Some(p.parent()?.to_owned())) {
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            command.env("PATH", std::env::join_paths(std::iter::once(dir).chain(std::env::split_paths(&path))).unwrap_or(path));
+        }
         if let Some(path) = &self.ipc.path {
             command.env(den_ipc::SOCKET_ENV, path);
         }
@@ -172,18 +234,27 @@ impl Den {
 
     pub fn run_command(&mut self, cmd: den_ipc::Command) {
         match cmd {
+            den_ipc::Command::Lock => self.lock_session(),
+            _ if self.is_locked() => {}
             den_ipc::Command::Focus(id) => self.activate(id),
             den_ipc::Command::Workspace(n) => self.switch_workspace(n),
+            den_ipc::Command::SetScale { screen, scale } => self.set_scale(&screen, scale),
         }
     }
 
     /// Topmost surface under `pos`: overlay/top layers, then windows, then bottom/background layers.
     pub fn surface_under(&self, pos: Point<f64, Logical>) -> Option<(WlSurface, Point<f64, Logical>)> {
-        let output = self.space.outputs().next()?;
-        let map = layer_map_for_output(output);
+        let output = self.output_at(pos)?;
+        let origin = self.space.output_geometry(&output)?.loc;
+        if self.is_locked() {
+            return self.lock_surface_on(&output).map(|s| (s.wl_surface().clone(), origin.to_f64()));
+        }
+        // Layer positions are relative to their output.
+        let map = layer_map_for_output(&output);
+        let local = pos - origin.to_f64();
         let layer_hit = |layer: Layer| {
-            let l = map.layer_under(layer, pos)?;
-            let loc = map.layer_geometry(l)?.loc;
+            let l = map.layer_under(layer, local)?;
+            let loc = map.layer_geometry(l)?.loc + origin;
             l.surface_under(pos - loc.to_f64(), WindowSurfaceType::ALL).map(|(s, p)| (s, (p + loc).to_f64()))
         };
         layer_hit(Layer::Overlay)
@@ -198,14 +269,19 @@ impl Den {
 
     /// The layer surface owning `surface`, if any (for keyboard focus on click).
     pub fn layer_for(&self, surface: &WlSurface) -> Option<LayerSurface> {
-        let map = layer_map_for_output(self.space.outputs().next()?);
-        map.layer_for_surface(surface, WindowSurfaceType::ALL).cloned()
+        self.space.outputs().find_map(|o| layer_map_for_output(o).layer_for_surface(surface, WindowSurfaceType::ALL).cloned())
     }
 
     pub fn focus(&mut self, window: Option<&Window>) {
+        if self.is_locked() {
+            return;
+        }
         let serial = SERIAL_COUNTER.next_serial();
         if let Some(w) = window {
             self.space.raise_element(w, true);
+            let id = window_id(w);
+            self.recent.retain(|r| *r != id);
+            self.recent.insert(0, id);
         }
         for w in self.space.elements() {
             w.set_activated(Some(w) == window);
@@ -218,7 +294,7 @@ impl Den {
 
     pub fn toggle_maximize(&mut self, window: &Window) {
         let toplevel = window.toplevel().expect("wayland window").clone();
-        let zone = layer_map_for_output(&self.output()).non_exclusive_zone();
+        let zone = self.zone(&self.output_for_window(window));
         let maximized = toplevel.current_state().states.contains(xdg_toplevel::State::Maximized);
         let ssd = deco::is_ssd(window);
         let new_loc = if maximized {
@@ -243,7 +319,7 @@ impl Den {
     fn unconstrain_popup(&self, popup: &PopupSurface) {
         let Ok(root) = find_popup_root_surface(&PopupKind::Xdg(popup.clone())) else { return };
         let Some(window) = self.window_for(&root) else { return };
-        let Some(output_geo) = self.space.output_geometry(&self.output()) else { return };
+        let Some(output_geo) = self.space.output_geometry(&self.output_for_window(&window)) else { return };
         let Some(window_geo) = self.space.element_geometry(&window) else { return };
         let mut target = output_geo;
         target.loc -= get_popup_toplevel_coords(&PopupKind::Xdg(popup.clone()));
@@ -264,6 +340,8 @@ pub fn window_id(window: &Window) -> u32 {
 #[derive(Default)]
 pub struct ClientState {
     pub compositor_state: CompositorClientState,
+    /// Den's own lock screen connection; the only client that sees ext-session-lock.
+    pub locker: bool,
 }
 
 impl ClientData for ClientState {
@@ -312,7 +390,8 @@ impl CompositorHandler for Den {
         }
 
         // Layer surfaces: re-arrange and send their first configure.
-        let output = self.output();
+        let output = self.space.outputs().find(|o| layer_map_for_output(o).layer_for_surface(surface, WindowSurfaceType::TOPLEVEL).is_some()).cloned();
+        let Some(output) = output else { return };
         let mut map = layer_map_for_output(&output);
         if let Some(layer) = map.layer_for_surface(surface, WindowSurfaceType::TOPLEVEL).cloned() {
             let sent = with_states(surface, |s| {
@@ -355,7 +434,7 @@ impl XdgShellHandler for Den {
 
     fn new_toplevel(&mut self, surface: ToplevelSurface) {
         // Bounds tell the client how much room there is; `place_new` centres it once it has a size.
-        let zone = layer_map_for_output(&self.output()).non_exclusive_zone();
+        let zone = self.zone(&self.pointer_output());
         surface.with_pending_state(|s| s.bounds = Some((zone.size.w, zone.size.h - TITLE_H).into()));
         let window = Window::new_wayland_window(surface);
         self.space.map_element(window.clone(), zone.loc, true);
@@ -445,11 +524,12 @@ impl WlrLayerShellHandler for Den {
     }
 
     fn layer_destroyed(&mut self, surface: WlrLayerSurface) {
-        let output = self.output();
-        let mut map = layer_map_for_output(&output);
-        let layer = map.layers().find(|l| l.layer_surface() == &surface).cloned();
-        if let Some(layer) = layer {
-            map.unmap_layer(&layer);
+        for output in self.space.outputs() {
+            let mut map = layer_map_for_output(output);
+            let layer = map.layers().find(|l| l.layer_surface() == &surface).cloned();
+            if let Some(layer) = layer {
+                map.unmap_layer(&layer);
+            }
         }
     }
 }
@@ -496,3 +576,7 @@ delegate_seat!(Den);
 delegate_data_device!(Den);
 delegate_output!(Den);
 delegate_cursor_shape!(Den);
+
+impl smithay::wayland::fractional_scale::FractionalScaleHandler for Den {}
+smithay::delegate_fractional_scale!(Den);
+smithay::delegate_viewporter!(Den);

@@ -13,7 +13,25 @@ pub struct State {
     pub workspaces: usize,
     pub active: usize,
     pub windows: Vec<WindowInfo>,
+    #[serde(default)]
+    pub screens: Vec<ScreenInfo>,
 }
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct ScreenInfo {
+    /// Connector name, e.g. `eDP-1`.
+    pub name: String,
+    /// Mode in pixels and mHz.
+    pub width: i32,
+    pub height: i32,
+    pub refresh: i32,
+    pub scale: f64,
+    /// The laptop's own panel.
+    pub builtin: bool,
+}
+
+/// Scales den-settings offers, as in the design.
+pub const SCALES: &[f64] = &[1.0, 1.25, 1.5, 2.0];
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct WindowInfo {
@@ -26,13 +44,37 @@ pub struct WindowInfo {
     pub minimized: bool,
 }
 
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum Command {
     /// Switch to the window's workspace and focus it.
     Focus(u32),
     /// Switch to a workspace (0-based).
     Workspace(usize),
+    /// Lock the session.
+    Lock,
+    /// Render a screen at this scale (1.25 = 125%) and remember it.
+    SetScale { screen: String, scale: f64 },
+}
+
+/// Friendly names for apps Den knows by their Wayland app_id; shown in the bar, overview and Alt+Tab.
+pub const APP_NAMES: &[(&str, &str)] = &[
+    ("org.kde.dolphin", "Bestanden"),
+    ("kitty", "Terminal"),
+    ("google-chrome", "Browser"),
+    ("thunderbird", "Mail"),
+    ("systemsettings", "Instellingen"),
+    ("dev.den.Settings", "Instellingen"),
+];
+
+/// Name for an app: the known name, else the app_id's last dotted part, capitalised.
+pub fn app_name(app_id: &str) -> String {
+    if let Some((_, name)) = APP_NAMES.iter().find(|(id, _)| *id == app_id) {
+        return (*name).to_owned();
+    }
+    let last = app_id.rsplit('.').next().unwrap_or_default();
+    let mut chars = last.chars();
+    chars.next().map_or_else(|| "Den".to_owned(), |c| c.to_uppercase().chain(chars).collect())
 }
 
 impl State {
@@ -46,9 +88,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn app_names() {
+        assert_eq!(app_name("kitty"), "Terminal");
+        assert_eq!(app_name("org.kde.dolphin"), "Bestanden");
+        assert_eq!(app_name("org.gnome.Calculator"), "Calculator");
+        assert_eq!(app_name("firefox"), "Firefox");
+        assert_eq!(app_name(""), "Den");
+    }
+
+    #[test]
     fn wire_format() {
         assert_eq!(serde_json::to_string(&Command::Focus(3)).unwrap(), r#"{"focus":3}"#);
         assert_eq!(serde_json::from_str::<Command>(r#"{"workspace":1}"#).unwrap(), Command::Workspace(1));
         assert!(serde_json::from_str::<Command>(r#"{"reboot":1}"#).is_err());
+        let set = Command::SetScale { screen: "eDP-1".into(), scale: 1.25 };
+        assert_eq!(serde_json::to_string(&set).unwrap(), r#"{"set_scale":{"screen":"eDP-1","scale":1.25}}"#);
     }
 }

@@ -1,4 +1,7 @@
 //! Den shell: top bar, dock and control center as layer-shell surfaces.
+//! `den-shell --lock` is the lock screen instead (started by den-compositor).
+
+mod lock;
 
 use gtk::prelude::*;
 use gtk::{glib, Align, Orientation};
@@ -34,7 +37,7 @@ const DOCK_APPS: &[(&str, &str, &str, &str, &str, &str)] = &[
     ("Muziek", "#b8304f", WHITE, MUSIC, "", ""),
     ("Foto\u{2019}s", "#7a5bb5", WHITE, "M4 5h16v14H4zM4 16l5-5 4 4 3-3 4 4M15.5 9.5h.01", "xdg-open ~/Pictures", ""),
     ("Code", "#2f4f9e", WHITE, "M8 8l-4 4 4 4M16 8l4 4-4 4M13.5 6l-3 12", "", ""),
-    ("Instellingen", "#5b6461", WHITE, "M4 7h9M17 7h3M15 5a2 2 0 1 0 0 4a2 2 0 1 0 0-4M4 17h3M11 17h9M9 15a2 2 0 1 0 0 4a2 2 0 1 0 0-4", "systemsettings", "systemsettings"),
+    ("Instellingen", "#5b6461", WHITE, "M4 7h9M17 7h3M15 5a2 2 0 1 0 0 4a2 2 0 1 0 0-4M4 17h3M11 17h9M9 15a2 2 0 1 0 0 4a2 2 0 1 0 0-4", "den-settings", "dev.den.Settings"),
 ];
 const DOCK_PLACES: &[(&str, &str, &str)] = &[
     ("Downloads", "M12 4v11M7 10l5 5 5-5M5 20h14", "xdg-open ~/Downloads"),
@@ -45,6 +48,9 @@ const DAYS: [&str; 7] = ["ma", "di", "wo", "do", "vr", "za", "zo"];
 const MONTHS: [&str; 12] = ["jan", "feb", "mrt", "apr", "mei", "jun", "jul", "aug", "sep", "okt", "nov", "dec"];
 
 fn main() -> glib::ExitCode {
+    if std::env::args().any(|a| a == "--lock") {
+        return lock::run_lock();
+    }
     let app = gtk::Application::builder().application_id("dev.den.Shell").build();
     app.connect_activate(|app| {
         if app.windows().is_empty() {
@@ -68,7 +74,8 @@ fn load_css() {
     gtk::style_context_add_provider_for_display(
         &gtk::gdk::Display::default().expect("no display"),
         &provider,
-        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        // Above the user's gtk.css (KDE writes Breeze there); every rule is scoped to window.den.
+        gtk::STYLE_PROVIDER_PRIORITY_USER + 1,
     );
 }
 
@@ -136,16 +143,6 @@ impl Hub {
         }
         true
     }
-}
-
-/// Name shown in the bar for a window: the dock label if we know the app, else the app_id's last part.
-fn app_label(app_id: &str) -> String {
-    if let Some((label, ..)) = DOCK_APPS.iter().find(|a| !a.5.is_empty() && a.5 == app_id) {
-        return label.to_string();
-    }
-    let last = app_id.rsplit('.').next().unwrap_or_default();
-    let mut chars = last.chars();
-    chars.next().map_or_else(|| "Den".to_owned(), |c| c.to_uppercase().chain(chars).collect())
 }
 
 // ---------- small helpers ----------
@@ -260,7 +257,7 @@ fn bar(app: &gtk::Application, cc: &gtk::ApplicationWindow, hub: &Rc<Hub>) {
             };
             dot.set_css_classes(&[class]);
         }
-        app_name.set_text(&state.focused().map_or_else(|| "Den".to_owned(), |w| app_label(&w.app_id)));
+        app_name.set_text(&state.focused().map_or_else(|| "Den".to_owned(), |w| den_ipc::app_name(&w.app_id)));
     });
 
     let cc_btn = button(&icon(SWITCHES, FG, 16), "Bedieningspaneel", "bar-btn");
@@ -579,14 +576,5 @@ mod tests {
         assert_eq!(parse_wpctl("Volume: 0.35"), Some(35.0));
         assert_eq!(parse_wpctl("Volume: 0.50 [MUTED]"), Some(50.0));
         assert_eq!(parse_wpctl("garbage"), None);
-    }
-
-    #[test]
-    fn app_labels() {
-        assert_eq!(app_label("kitty"), "Terminal");
-        assert_eq!(app_label("org.kde.dolphin"), "Bestanden");
-        assert_eq!(app_label("org.gnome.Calculator"), "Calculator");
-        assert_eq!(app_label("firefox"), "Firefox");
-        assert_eq!(app_label(""), "Den");
     }
 }

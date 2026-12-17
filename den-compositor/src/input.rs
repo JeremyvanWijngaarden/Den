@@ -2,7 +2,7 @@
 
 use smithay::{
     backend::input::{
-        AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, InputBackend, InputEvent, KeyState,
+        AbsolutePositionEvent, Axis, PointerMotionEvent, AxisSource, ButtonState, Event, InputBackend, InputEvent, KeyState,
         KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent,
     },
     desktop::Window,
@@ -41,6 +41,13 @@ enum Action {
     Workspace(usize),
     MoveTo(usize),
     Quit,
+    Switch { backwards: bool },
+    SwitchDone,
+    SwitchCancel,
+    Overview,
+    CloseOverview,
+    Lock,
+    Vt(i32),
 }
 
 impl Den {
@@ -51,24 +58,73 @@ impl Den {
                 let time = Event::time_msec(&event);
                 let pressed = event.state() == KeyState::Pressed;
                 let keyboard = self.seat.get_keyboard().expect("keyboard");
-                let action = keyboard.input(self, event.key_code(), event.state(), serial, time, |_, mods, key| {
+                if self.is_locked() && pressed {
+                    // Restarts the lock screen if it died; otherwise a no-op.
+                    self.lock_session();
+                }
+                let action = keyboard.input(self, event.key_code(), event.state(), serial, time, |den, mods, key| {
+                    // Ctrl+Alt+F1..F12 arrive as these keysyms; allowed even while locked (other VTs log in on their own).
+                    let sym = key.modified_sym().raw();
+                    if pressed && (keysyms::KEY_XF86Switch_VT_1..=keysyms::KEY_XF86Switch_VT_12).contains(&sym) {
+                        return FilterResult::Intercept(Some(Action::Vt((sym - keysyms::KEY_XF86Switch_VT_1 + 1) as i32)));
+                    }
+                    if den.is_locked() {
+                        return FilterResult::Forward;
+                    }
+                    let raw = key.raw_syms().first().map_or(0, |k| k.raw());
+                    let tab = matches!(raw, keysyms::KEY_Tab | keysyms::KEY_ISO_Left_Tab);
+                    if den.switcher.is_some() {
+                        // While Alt+Tab is up every key is ours; letting go of Alt picks the window.
+                        return FilterResult::Intercept(if !mods.alt {
+                            Some(Action::SwitchDone)
+                        } else if pressed && tab {
+                            Some(Action::Switch { backwards: mods.shift })
+                        } else if pressed && raw == keysyms::KEY_Escape {
+                            Some(Action::SwitchCancel)
+                        } else {
+                            None
+                        });
+                    }
+                    if pressed && tab && mods.alt && !mods.logo {
+                        return FilterResult::Intercept(Some(Action::Switch { backwards: mods.shift }));
+                    }
+                    if pressed && tab && mods.logo {
+                        return FilterResult::Intercept(Some(Action::Overview));
+                    }
+                    if pressed && den.overview_open() && raw == keysyms::KEY_Escape {
+                        return FilterResult::Intercept(Some(Action::CloseOverview));
+                    }
                     if !(pressed && mods.logo) {
                         return FilterResult::Forward;
                     }
                     // Digits by their unshifted key, so Super+Shift+1 still reads as 1.
-                    let raw = key.raw_syms().first().map_or(0, |k| k.raw());
                     if (keysyms::KEY_1..keysyms::KEY_1 + crate::state::WORKSPACES as u32).contains(&raw) {
                         let n = (raw - keysyms::KEY_1) as usize;
-                        return FilterResult::Intercept(if mods.shift { Action::MoveTo(n) } else { Action::Workspace(n) });
+                        return FilterResult::Intercept(Some(if mods.shift { Action::MoveTo(n) } else { Action::Workspace(n) }));
                     }
                     match key.modified_sym().raw() {
-                        keysyms::KEY_Return => FilterResult::Intercept(Action::Spawn("kitty")),
-                        keysyms::KEY_q => FilterResult::Intercept(Action::CloseFocused),
-                        keysyms::KEY_Escape => FilterResult::Intercept(Action::Quit),
+                        keysyms::KEY_Return => FilterResult::Intercept(Some(Action::Spawn("kitty"))),
+                        keysyms::KEY_q => FilterResult::Intercept(Some(Action::CloseFocused)),
+                        // Super+Shift+L too: nested in KDE, the host takes Super+L for its own lock.
+                        keysyms::KEY_l | keysyms::KEY_L => FilterResult::Intercept(Some(Action::Lock)),
+                        keysyms::KEY_Escape => FilterResult::Intercept(Some(Action::Quit)),
                         _ => FilterResult::Forward,
                     }
                 });
-                match action {
+                match action.flatten() {
+                    Some(Action::Switch { backwards }) => self.switcher_step(backwards),
+                    Some(Action::SwitchDone) => self.switcher_finish(),
+                    Some(Action::SwitchCancel) => self.switcher_cancel(),
+                    Some(Action::Overview) => self.toggle_overview(),
+                    Some(Action::Lock) => self.lock_session(),
+                    Some(Action::Vt(n)) => {
+                        if let Some(session) = &mut self.session {
+                            if let Err(e) = smithay::backend::session::Session::change_vt(session, n) {
+                                tracing::warn!("could not switch to VT {n}: {e}");
+                            }
+                        }
+                    }
+                    Some(Action::CloseOverview) => self.toggle_overview(),
                     Some(Action::Spawn(cmd)) => self.spawn(cmd),
                     Some(Action::Workspace(n)) => self.switch_workspace(n),
                     Some(Action::MoveTo(n)) => {
@@ -90,21 +146,38 @@ impl Den {
                 let output = self.output();
                 let Some(geo) = self.space.output_geometry(&output) else { return };
                 let pos = event.position_transformed(geo.size) + geo.loc.to_f64();
-                if let Some((window, grab)) = self.moving.clone() {
-                    let loc = self.keep_bar_visible(&window, (pos - grab).to_i32_round());
-                    self.space.map_element(window, loc, true);
-                }
-                self.resize_motion(pos);
-                let under = self.surface_under(pos);
-                self.cursor_override = self.our_cursor(pos, under.is_some());
+                self.pointer_moved(pos, event.time_msec());
+            }
+
+            // libinput (DRM session): relative motion; it may cross onto a neighbouring screen, else stays on this one.
+            InputEvent::PointerMotion { event } => {
                 let pointer = self.seat.get_pointer().expect("pointer");
-                pointer.motion(self, under, &MotionEvent { location: pos, serial: SERIAL_COUNTER.next_serial(), time: event.time_msec() });
-                pointer.frame(self);
+                let mut pos = pointer.current_location() + event.delta();
+                let output = self.output_at(pos).unwrap_or_else(|| self.pointer_output());
+                let Some(geo) = self.space.output_geometry(&output) else { return };
+                pos.x = pos.x.clamp(geo.loc.x as f64, (geo.loc.x + geo.size.w - 1) as f64);
+                pos.y = pos.y.clamp(geo.loc.y as f64, (geo.loc.y + geo.size.h - 1) as f64);
+                self.pointer_moved(pos, event.time_msec());
             }
 
             InputEvent::PointerButton { event } => {
                 let pointer = self.seat.get_pointer().expect("pointer");
                 let state = event.state();
+                if self.is_locked() {
+                    // Straight to the lock screen; no title bars, layers or Den UI.
+                    self.focus_lock_surface();
+                    pointer.button(self, &ButtonEvent { button: event.button_code(), state, serial: SERIAL_COUNTER.next_serial(), time: event.time_msec() });
+                    pointer.frame(self);
+                    return;
+                }
+                if self.overview_open() {
+                    let pos = pointer.current_location();
+                    match state {
+                        ButtonState::Pressed => self.overview_press(pos),
+                        ButtonState::Released => self.overview_release(pos),
+                    }
+                    return;
+                }
                 if state == ButtonState::Released {
                     self.moving = None;
                     self.end_resize();
@@ -136,6 +209,35 @@ impl Den {
 
             _ => {}
         }
+    }
+
+    fn pointer_moved(&mut self, pos: Point<f64, Logical>, time: u32) {
+        if self.is_locked() {
+            self.cursor_override = None;
+            let under = self.surface_under(pos);
+            let pointer = self.seat.get_pointer().expect("pointer");
+            pointer.motion(self, under, &MotionEvent { location: pos, serial: SERIAL_COUNTER.next_serial(), time });
+            pointer.frame(self);
+            return;
+        }
+        if self.overview_open() {
+            self.overview_motion(pos);
+            self.cursor_override = Some(CursorIcon::Default);
+            let pointer = self.seat.get_pointer().expect("pointer");
+            pointer.motion(self, None, &MotionEvent { location: pos, serial: SERIAL_COUNTER.next_serial(), time });
+            pointer.frame(self);
+            return;
+        }
+        if let Some((window, grab)) = self.moving.clone() {
+            let loc = self.keep_bar_visible(&window, (pos - grab).to_i32_round());
+            self.space.map_element(window, loc, true);
+        }
+        self.resize_motion(pos);
+        let under = self.surface_under(pos);
+        self.cursor_override = self.our_cursor(pos, under.is_some());
+        let pointer = self.seat.get_pointer().expect("pointer");
+        pointer.motion(self, under, &MotionEvent { location: pos, serial: SERIAL_COUNTER.next_serial(), time });
+        pointer.frame(self);
     }
 
     /// Title bar or resize border under `pos`, topmost window first; a window body or a

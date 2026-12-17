@@ -1,15 +1,25 @@
-//! Den compositor. Runs nested in a window on your current desktop for now.
+//! Den compositor. Started from a TTY (or a display manager) it drives the screen itself;
+//! started inside another desktop it runs nested in a window.
 //!
 //! `den-compositor -c den-shell` starts the shell inside it.
 //! Keys: Super+Return terminal, Super+Q close window, Super+1..4 workspace,
-//! Super+Shift+1..4 move window there, Super+Escape quit.
+//! Super+Shift+1..4 move window there, Super+Tab overview, Super+L or Super+Shift+L lock,
+//! Alt+Tab / Alt+Shift+Tab switch windows, Super+Escape quit.
 
+mod cursor;
 mod deco;
+mod display;
 mod input;
 mod ipc;
+mod keyboard;
+mod lock;
+mod overview;
 mod render;
 mod state;
+mod switcher;
 mod text;
+mod udev;
+mod ui;
 mod windows;
 
 use smithay::reexports::{calloop::EventLoop, wayland_server::Display};
@@ -19,9 +29,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
 
-    let mut event_loop: EventLoop<state::Den> = EventLoop::try_new()?;
+    let mut event_loop: EventLoop<'static, state::Den> = EventLoop::try_new()?;
     let mut state = state::Den::new(&mut event_loop, Display::new()?);
-    render::init_winit(&mut event_loop, &mut state)?;
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_some() {
+        render::init_winit(&mut event_loop, &mut state)?;
+    } else {
+        udev::init_udev(&mut event_loop, &mut state)?;
+    }
     if let Err(e) = ipc::listen(&event_loop, &mut state) {
         tracing::warn!("no IPC socket, the shell will show static state: {e}");
     }

@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=Den
+Comment=Den shell and compositor
+Exec=/usr/local/bin/den-session
+Type=Application
+DesktopNames=Den

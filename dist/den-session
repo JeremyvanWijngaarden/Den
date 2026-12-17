@@ -1,0 +1,11 @@
+#!/bin/sh
+# Starts Den as a full session (DRM backend). Installed as /usr/local/bin/den-session and
+# picked on the login screen through den.desktop; also works typed on a TTY after logging in.
+# Logs go to ~/.local/state/den/den.log.
+unset DISPLAY WAYLAND_DISPLAY  # never nest: drive the screen ourselves
+export XDG_CURRENT_DESKTOP=Den XDG_SESSION_DESKTOP=den XDG_SESSION_TYPE=wayland
+log="${XDG_STATE_HOME:-$HOME/.local/state}/den"
+mkdir -p "$log"
+# Portals and D-Bus-activated apps need to know where Den is.
+exec den-compositor -c 'dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP DEN_SOCKET; den-shell' \
+    >>"$log/den.log" 2>&1

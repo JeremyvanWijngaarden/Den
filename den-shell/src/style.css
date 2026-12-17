@@ -98,3 +98,38 @@ scale.cc-slider slider { min-width: 0; min-height: 0; margin: 0; padding: 0; bac
 .art { min-width: 48px; min-height: 48px; border-radius: 10px; background-color: #6fbf9a; }
 window.den .round-btn { min-width: 32px; min-height: 32px; border-radius: 16px; }
 window.den .round-btn:hover { background-color: rgba(255, 255, 255, 0.1); }
+
+/* ---------- lock screen ---------- */
+window.lock {
+  background-color: #0d211d;
+  background-image:
+    radial-gradient(circle farthest-side at 15% 90%, alpha(#1f5a48, 0.95), transparent),
+    radial-gradient(circle farthest-side at 80% 5%, alpha(#2d6e58, 0.95), transparent),
+    radial-gradient(circle farthest-side at 85% 95%, alpha(#b8925a, 0.35), transparent),
+    radial-gradient(circle farthest-side at 35% 20%, alpha(#7fb39b, 0.3), transparent);
+  color: #f2f5f3;
+}
+window.lock .lock-status { margin: 18px 24px 0 0; }
+window.lock .lock-layout { font-size: 13px; font-weight: 600; }
+window.lock .lock-clock { margin-top: 84px; }
+window.lock .lock-date { font-size: 22px; font-weight: 500; }
+window.lock .lock-time { font-size: 128px; font-weight: 600; letter-spacing: -2px; font-feature-settings: "tnum"; }
+window.lock .lock-media { margin-top: 64px; min-width: 340px; padding: 10px; border-radius: 16px;
+  background-color: rgba(20, 30, 27, 0.45); border: 1px solid rgba(255, 255, 255, 0.12); }
+window.lock .lock-avatar { min-width: 76px; min-height: 76px; border-radius: 38px; background-color: #6fbf9a; color: #0d211d;
+  font-size: 32px; font-weight: 700; box-shadow: 0 0 0 4px rgba(255, 255, 255, 0.18); }
+window.lock .lock-name { font-size: 17px; font-weight: 600; }
+window.lock .lock-field { min-width: 260px; min-height: 40px; padding: 0 4px 0 16px; border-radius: 20px;
+  background-color: rgba(255, 255, 255, 0.16); border: 1px solid rgba(255, 255, 255, 0.2); }
+/* GtkPasswordEntry's CSS node is `entry.password`. */
+window.den.lock entry.lock-entry, window.den.lock entry.lock-entry:focus-within, window.den.lock entry.lock-entry > text {
+  background-color: transparent; background-image: none; background: none; border: none; box-shadow: none; outline: none;
+  color: #f2f5f3; font-size: 14px; min-height: 0; padding: 0; }
+window.lock .lock-field text placeholder { color: #c3cbc7; }
+window.lock .lock-field image { color: #c3cbc7; }
+window.den button.lock-go { min-width: 32px; min-height: 32px; border-radius: 16px; background-color: #6fbf9a; margin: 4px 0; }
+window.lock .lock-hint { font-size: 12px; color: #d3dad7; min-height: 16px; }
+window.lock .lock-power { margin-bottom: 48px; }
+window.lock .lock-circle { min-width: 48px; min-height: 48px; border-radius: 24px;
+  background-color: rgba(255, 255, 255, 0.14); border: 1px solid rgba(255, 255, 255, 0.16); }
+window.lock .lock-power-label { font-size: 12px; font-weight: 500; }

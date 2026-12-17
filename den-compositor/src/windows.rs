@@ -1,7 +1,7 @@
 //! Window management: workspaces, minimising, interactive resize and first placement.
 
 use smithay::{
-    desktop::{layer_map_for_output, Window},
+    desktop::Window,
     reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::{self, ResizeEdge},
     utils::{Logical, Point, Size},
     wayland::{compositor::with_states, shell::xdg::XdgToplevelSurfaceData},
@@ -82,6 +82,25 @@ impl Den {
     }
 
     /// Hides the current workspace's windows and shows workspace `n`'s, keeping their stacking.
+    /// After a screen is unplugged: windows whose centre is on no screen move to the primary one.
+    pub fn rescue_offscreen(&mut self) {
+        let home = self.zone(&self.output()).loc;
+        let lost = |den: &Self, w: &Window, loc: Point<i32, Logical>| {
+            den.output_at(loc.to_f64() + w.geometry().size.to_f64().downscale(2.0).to_point()).is_none()
+        };
+        for w in self.space.elements().cloned().collect::<Vec<_>>() {
+            if self.space.element_location(&w).is_some_and(|loc| lost(self, &w, loc)) {
+                self.space.map_element(w, home, false);
+            }
+        }
+        let moved: Vec<bool> = self.hidden.iter().map(|h| lost(self, &h.window, h.loc)).collect();
+        for (h, lost) in self.hidden.iter_mut().zip(moved) {
+            if lost {
+                h.loc = home;
+            }
+        }
+    }
+
     pub fn switch_workspace(&mut self, n: usize) {
         if n == self.workspace || n >= WORKSPACES {
             return;
@@ -189,7 +208,8 @@ impl Den {
 
     /// `loc` moved down if needed so the window's title bar stays below the bar and reachable.
     pub fn keep_bar_visible(&self, window: &Window, loc: Point<i32, Logical>) -> Point<i32, Logical> {
-        let zone = layer_map_for_output(&self.output()).non_exclusive_zone();
+        let centre = loc.to_f64() + window.geometry().size.to_f64().downscale(2.0).to_point();
+        let zone = self.zone(&self.output_at(centre).unwrap_or_else(|| self.output()));
         let top = zone.loc.y + if deco::is_ssd(window) { TITLE_H } else { 0 };
         (loc.x, loc.y.max(top)).into()
     }
@@ -215,7 +235,7 @@ impl Den {
         if toplevel.current_state().states.contains(xdg_toplevel::State::Maximized) {
             return;
         }
-        let zone = layer_map_for_output(&self.output()).non_exclusive_zone();
+        let zone = self.zone(&self.output_for_window(window));
         let bar = if deco::is_ssd(window) { TITLE_H } else { 0 };
         let room: Size<i32, Logical> = (zone.size.w, zone.size.h - bar).into();
         let fit: Size<i32, Logical> = (size.w.min(room.w), size.h.min(room.h)).into();

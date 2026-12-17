@@ -1,0 +1,181 @@
+//! Drawing helpers for Den's own UI (overview, Alt+Tab): rounded boxes, text labels and live
+//! window thumbnails.
+
+use std::{cell::RefCell, collections::HashMap};
+
+use smithay::{
+    backend::{
+        allocator::Fourcc,
+        renderer::{
+            element::{
+                memory::{MemoryRenderBuffer, MemoryRenderBufferRenderElement},
+                surface::WaylandSurfaceRenderElement,
+                utils::{CropRenderElement, RescaleRenderElement},
+                AsRenderElements, Kind,
+            },
+            gles::{element::PixelShaderElement, GlesPixelProgram, GlesRenderer, Uniform, UniformName, UniformType, UniformValue},
+        },
+    },
+    desktop::Window,
+    utils::{Logical, Point, Rectangle, Scale, Size, Transform},
+};
+
+use crate::render::DenElement;
+
+pub const ACCENT: [f32; 4] = [0x6f as f32 / 255.0, 0xbf as f32 / 255.0, 0x9a as f32 / 255.0, 1.0];
+pub const FG: [u8; 3] = [0xec, 0xef, 0xed];
+pub const DARK: [u8; 3] = [0x0d, 0x21, 0x1d];
+
+/// Straight (not premultiplied) RGBA from 8-bit channels and an opacity.
+pub const fn rgba(r: u8, g: u8, b: u8, a: f32) -> [f32; 4] {
+    [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, a]
+}
+
+pub const CLEAR: [f32; 4] = [0.0; 4];
+
+/// Signed-distance rounded rectangle with an inner border, anti-aliased.
+const SHADER: &str = r#"
+precision mediump float;
+#if defined(DEBUG_FLAGS)
+uniform float tint;
+#endif
+uniform float alpha;
+uniform vec2 size;
+varying vec2 v_coords;
+uniform vec4 fill;
+uniform vec4 border;
+uniform float radius;
+uniform float border_width;
+
+float rounded_box(vec2 p, vec2 half_size, float r) {
+    vec2 q = abs(p) - half_size + r;
+    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+}
+
+void main() {
+    vec2 p = v_coords * size - size * 0.5;
+    float d = rounded_box(p, size * 0.5, min(radius, min(size.x, size.y) * 0.5));
+    float outer = clamp(0.5 - d, 0.0, 1.0);
+    float inner = clamp(0.5 - d - border_width, 0.0, 1.0);
+    vec4 color = mix(border, fill, inner) * outer;
+#if defined(DEBUG_FLAGS)
+    if (tint == 1.0)
+        color = vec4(0.0, 0.2, 0.0, 0.2) + color * 0.8;
+#endif
+    gl_FragColor = color * alpha;
+}
+"#;
+
+#[derive(Clone)]
+pub struct Ui {
+    shader: GlesPixelProgram,
+    /// The screen's scale: positions and sizes stay logical, pixels follow this.
+    scale: f64,
+}
+
+impl Ui {
+    pub fn new(renderer: &mut GlesRenderer) -> Self {
+        let uniforms = [
+            UniformName::new("fill", UniformType::_4f),
+            UniformName::new("border", UniformType::_4f),
+            UniformName::new("radius", UniformType::_1f),
+            UniformName::new("border_width", UniformType::_1f),
+        ];
+        let shader = renderer.compile_custom_pixel_shader(SHADER, &uniforms).expect("rounded-box shader compiles");
+        Self { shader, scale: 1.0 }
+    }
+
+    /// The same helpers, drawing for a screen at `scale`.
+    pub fn at_scale(&self, scale: f64) -> Self {
+        Self { scale, ..self.clone() }
+    }
+
+    /// A rounded box. `border` is drawn inside the area, `border_w` wide.
+    pub fn rect(&self, area: Rectangle<i32, Logical>, fill: [f32; 4], border: [f32; 4], border_w: f32, radius: f32) -> DenElement {
+        let premul = |[r, g, b, a]: [f32; 4]| UniformValue::_4f(r * a, g * a, b * a, a);
+        DenElement::Shader(PixelShaderElement::new(
+            self.shader.clone(),
+            area,
+            None,
+            1.0,
+            vec![
+                Uniform::new("fill", premul(fill)),
+                Uniform::new("border", premul(border)),
+                // The shader works in physical pixels.
+                Uniform::new("radius", UniformValue::_1f(radius * self.scale as f32)),
+                Uniform::new("border_width", UniformValue::_1f(border_w * self.scale as f32)),
+            ],
+            Kind::Unspecified,
+        ))
+    }
+
+    /// A line of text, rasterised at this screen's pixel size and cached by content.
+    pub fn label(&self, text: &str, px: f32, color: [u8; 3], max_w: i32) -> Option<Label> {
+        label(text, px, color, max_w, self.scale as f32)
+    }
+
+    pub fn draw_label(&self, renderer: &mut GlesRenderer, label: &Label, at: Point<i32, Logical>) -> Option<DenElement> {
+        let pos = at.to_f64().to_physical(self.scale);
+        MemoryRenderBufferRenderElement::from_buffer(renderer, pos, &label.buffer, None, None, Some(label.size), Kind::Unspecified)
+            .ok()
+            .map(DenElement::Memory)
+    }
+
+    /// A window's live content scaled by `scale` with its top-left at `at`, optionally clipped.
+    pub fn thumbnail(
+        &self,
+        renderer: &mut GlesRenderer,
+        window: &Window,
+        at: Point<i32, Logical>,
+        scale: f64,
+        clip: Option<Rectangle<i32, Logical>>,
+    ) -> Vec<DenElement> {
+        // Surface elements ignore the scale for their size, so shrink them around the surface origin.
+        let origin = (at.to_f64() - window.geometry().loc.to_f64().upscale(scale)).to_physical(self.scale).to_i32_round();
+        let elements: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
+            window.render_elements(renderer, origin, Scale::from(self.scale), 1.0);
+        let elements = elements.into_iter().map(|e| RescaleRenderElement::from_element(e, origin, scale));
+        match clip {
+            None => elements.map(DenElement::Thumb).collect(),
+            Some(clip) => elements
+                .filter_map(|e| CropRenderElement::from_element(e, self.scale, clip.to_physical_precise_round(self.scale)))
+                .map(DenElement::Crop)
+                .collect(),
+        }
+    }
+}
+
+/// A rasterised line of text, cached by content.
+#[derive(Clone)]
+pub struct Label {
+    buffer: MemoryRenderBuffer,
+    /// Logical size, for layout.
+    pub size: Size<i32, Logical>,
+}
+
+fn label(text: &str, px: f32, color: [u8; 3], max_w: i32, scale: f32) -> Option<Label> {
+    type Key = (String, u32, [u8; 3], i32);
+    let (px, max_w) = (px * scale, (max_w as f32 * scale) as i32);
+    thread_local! {
+        static CACHE: RefCell<HashMap<Key, Option<Label>>> = RefCell::new(HashMap::new());
+    }
+    CACHE.with_borrow_mut(|cache| {
+        if cache.len() > 256 {
+            cache.clear();
+        }
+        cache
+            .entry((text.to_owned(), px.to_bits(), color, max_w))
+            .or_insert_with(|| {
+                let (px, w, h) = crate::text::render(text, px, color, max_w)?;
+                let buffer = MemoryRenderBuffer::from_slice(&px, Fourcc::Argb8888, (w, h), 1, Transform::Normal, None);
+                let logical = |v: i32| (v as f32 / scale).ceil() as i32;
+                Some(Label { buffer, size: (logical(w), logical(h)).into() })
+            })
+            .clone()
+    })
+}
+
+/// `rect` grown by `by` on every side.
+pub fn grow(rect: Rectangle<i32, Logical>, by: i32) -> Rectangle<i32, Logical> {
+    Rectangle::new((rect.loc.x - by, rect.loc.y - by).into(), (rect.size.w + 2 * by, rect.size.h + 2 * by).into())
+}

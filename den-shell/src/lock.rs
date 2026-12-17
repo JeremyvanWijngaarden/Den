@@ -1,0 +1,198 @@
+//! Lock screen (`den-shell --lock`), after the design's "Vergrendelscherm". den-compositor starts
+//! it on a private connection when the session locks; it unlocks once PAM accepts the password.
+
+use gtk::prelude::*;
+use gtk::{gio, glib, Align};
+use gtk4_session_lock::Instance;
+use pam_client2::{conv_mock::Conversation, Context, Flag};
+
+use crate::{button, hbox, icon, label, media, run, tick, vbox, DARK, FG, WIFI};
+
+const KEYBOARD: &str = "M3 6h18v12H3zM7 10h.01M11 10h.01M15 10h.01M7 14h10";
+const ARROW: &str = "M5 12h14M13 6l6 6-6 6";
+const POWER: [(&str, &str, &str); 3] = [
+    ("Slaapstand", "M20 14.5A8 8 0 1 1 9.5 4a6.5 6.5 0 0 0 10.5 10.5z", "systemctl suspend"),
+    ("Herstarten", "M4 12a8 8 0 1 0 2.5-5.8M4 4v4h4", "systemctl reboot"),
+    ("Uitschakelen", "M12 3v9M6.3 6.3a8 8 0 1 0 11.4 0", "systemctl poweroff"),
+];
+const DAYS: [&str; 7] = ["maandag", "dinsdag", "woensdag", "donderdag", "vrijdag", "zaterdag", "zondag"];
+const MONTHS: [&str; 12] =
+    ["januari", "februari", "maart", "april", "mei", "juni", "juli", "augustus", "september", "oktober", "november", "december"];
+/// PAM service used to check the password: Den's own (dist/den-lock.pam) once installed, else `login`.
+fn pam_service() -> &'static str {
+    if std::path::Path::new("/etc/pam.d/den-lock").exists() { "den-lock" } else { "login" }
+}
+
+pub fn run_lock() -> glib::ExitCode {
+    let app = gtk::Application::builder().application_id("dev.den.Lock").flags(gio::ApplicationFlags::NON_UNIQUE).build();
+    app.connect_activate(|app| {
+        crate::load_css();
+        // Windows come per monitor from the lock, so keep the app alive without one.
+        std::mem::forget(app.hold());
+        let lock = Instance::new();
+        let a = app.clone();
+        lock.connect_monitor(move |lock, monitor| {
+            let win = window(&a, lock);
+            lock.assign_window_to_monitor(&win, monitor);
+            win.present();
+        });
+        // Refused (another locker) or unlocked: nothing left to do.
+        let a = app.clone();
+        lock.connect_failed(move |_| a.quit());
+        let a = app.clone();
+        lock.connect_unlocked(move |_| a.quit());
+        lock.lock();
+    });
+    app.run_with_args::<&str>(&[])
+}
+
+/// True when PAM accepts `password` for `user`. Blocking.
+fn authenticate(user: &str, password: &str) -> bool {
+    let conversation = Conversation::with_credentials(user, password);
+    let Ok(mut context) = Context::new(pam_service(), Some(user), conversation) else { return false };
+    context.authenticate(Flag::NONE).is_ok() && context.acct_mgmt(Flag::NONE).is_ok()
+}
+
+fn long_date(now: &glib::DateTime) -> String {
+    let day = DAYS[(now.day_of_week() as usize + 6) % 7];
+    format!("{day} {} {}", now.day_of_month(), MONTHS[now.month() as usize - 1])
+}
+
+fn window(app: &gtk::Application, lock: &Instance) -> gtk::ApplicationWindow {
+    let win = gtk::ApplicationWindow::new(app);
+    win.add_css_class("den");
+    win.add_css_class("lock");
+    let page = vbox(0, "");
+
+    // Status, top right.
+    let status = hbox(14, "lock-status");
+    status.set_halign(Align::End);
+    status.append(&icon(WIFI, FG, 18));
+    status.append(&icon(KEYBOARD, FG, 18));
+    // Den's keyboard follows xkbcommon's defaults, which read this variable.
+    let layout = std::env::var("XKB_DEFAULT_LAYOUT").ok().filter(|l| !l.is_empty()).unwrap_or_else(|| "us".into());
+    status.append(&label(&layout.split(',').next().unwrap_or("us").to_uppercase(), "lock-layout"));
+    page.append(&status);
+
+    // Clock.
+    let clock_box = vbox(4, "lock-clock");
+    clock_box.set_halign(Align::Center);
+    let date = label("", "lock-date");
+    let clock = label("", "lock-time");
+    date.set_xalign(0.5);
+    clock.set_xalign(0.5);
+    clock_box.append(&date);
+    clock_box.append(&clock);
+    tick(move |now| {
+        date.set_text(&long_date(now));
+        clock.set_text(&now.format("%H:%M").map(|s| s.to_string()).unwrap_or_default());
+    });
+    page.append(&clock_box);
+
+    let card = media(&win);
+    card.add_css_class("lock-media");
+    card.set_halign(Align::Center);
+    page.append(&card);
+
+    let spacer = vbox(0, "");
+    spacer.set_vexpand(true);
+    page.append(&spacer);
+
+    // User and password.
+    let user = glib::user_name().to_string_lossy().into_owned();
+    let real = glib::real_name().to_string_lossy().into_owned();
+    let name = real.split_whitespace().next().filter(|n| *n != "Unknown").map_or(user.clone(), str::to_owned);
+    let form = vbox(14, "lock-form");
+    form.set_halign(Align::Center);
+    let avatar = label(&name.chars().next().unwrap_or('?').to_uppercase().to_string(), "lock-avatar");
+    avatar.set_xalign(0.5);
+    avatar.set_halign(Align::Center);
+    let who = label(&name, "lock-name");
+    who.set_xalign(0.5);
+    form.append(&avatar);
+    form.append(&who);
+
+    let field = hbox(8, "lock-field");
+    let entry = gtk::PasswordEntry::new();
+    entry.set_property("placeholder-text", "Wachtwoord");
+    entry.set_hexpand(true);
+    entry.add_css_class("lock-entry");
+    entry.update_property(&[gtk::accessible::Property::Label("Wachtwoord")]);
+    let go = button(&icon(ARROW, DARK, 16), "Ontgrendelen", "lock-go");
+    field.append(&entry);
+    field.append(&go);
+    form.append(&field);
+    let hint = label("", "lock-hint");
+    hint.set_xalign(0.5);
+    form.append(&hint);
+    page.append(&form);
+
+    let submit = {
+        let (entry, hint, lock) = (entry.clone(), hint.clone(), lock.clone());
+        move || {
+            let password = entry.text().to_string();
+            if password.is_empty() {
+                return;
+            }
+            entry.set_text("");
+            entry.set_sensitive(false);
+            hint.set_text("Controleren…");
+            let (entry, hint, lock, user) = (entry.clone(), hint.clone(), lock.clone(), user.clone());
+            glib::spawn_future_local(async move {
+                // shortcut: the password lives in ordinary Strings until dropped, not zeroed memory.
+                let ok = gio::spawn_blocking(move || authenticate(&user, &password)).await.unwrap_or(false);
+                if ok {
+                    lock.unlock();
+                } else {
+                    hint.set_text("Onjuist wachtwoord");
+                    entry.set_sensitive(true);
+                    entry.grab_focus();
+                }
+            });
+        }
+    };
+    let s = submit.clone();
+    entry.connect_activate(move |_| s());
+    go.connect_clicked(move |_| submit());
+
+    let spacer = vbox(0, "");
+    spacer.set_vexpand(true);
+    page.append(&spacer);
+
+    // Power actions.
+    let power = hbox(36, "lock-power");
+    power.set_halign(Align::Center);
+    for (name, d, cmd) in POWER {
+        let col = vbox(8, "");
+        let circle = hbox(0, "lock-circle");
+        let img = icon(d, FG, 20);
+        img.set_hexpand(true);
+        circle.append(&img);
+        circle.set_halign(Align::Center);
+        col.append(&circle);
+        let l = label(name, "lock-power-label");
+        l.set_xalign(0.5);
+        col.append(&l);
+        let b = button(&col, name, "lock-power-btn");
+        b.connect_clicked(move |_| run(cmd));
+        power.append(&b);
+    }
+    page.append(&power);
+
+    win.set_child(Some(&page));
+    entry.grab_focus();
+    win
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dutch_long_date() {
+        let d = glib::DateTime::from_local(2026, 12, 17, 14, 32, 0.0).unwrap();
+        assert_eq!(long_date(&d), "donderdag 17 december");
+        let d = glib::DateTime::from_local(2026, 3, 1, 9, 0, 0.0).unwrap();
+        assert_eq!(long_date(&d), "zondag 1 maart");
+    }
+}

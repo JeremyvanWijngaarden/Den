@@ -4,9 +4,10 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-smithay = { version = "0.7", default-features = false, features = ["backend_winit", "wayland_frontend", "desktop", "renderer_glow", "backend_drm"] }
+smithay = { version = "0.7", default-features = false, features = ["backend_winit", "wayland_frontend", "desktop", "renderer_glow", "backend_drm", "backend_gbm", "backend_libinput", "backend_session_libseat", "backend_udev", "use_system_lib"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 den-ipc = { path = "../den-ipc" }
 fontdue = "0.9"
 serde_json = "1"
+xcursor = "0.3"
