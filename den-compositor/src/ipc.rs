@@ -11,10 +11,12 @@ use smithay::{
     desktop::Window,
     reexports::calloop::{generic::Generic, EventLoop, Interest, LoopHandle, Mode, PostAction},
     utils::IsAlive,
-    wayland::{compositor::with_states, shell::xdg::XdgToplevelSurfaceData},
 };
 
-use crate::state::{window_id, Den, WORKSPACES};
+use crate::{
+    state::{window_id, Den, WORKSPACES},
+    windows::toplevel_info,
+};
 
 /// A client sending more than this without a newline is dropped.
 const MAX_LINE: usize = 64 * 1024;
@@ -81,7 +83,7 @@ fn add_client(handle: &LoopHandle<'static, Den>, state: &mut Den, stream: UnixSt
 
 /// Sends the current state to every client if it changed. Called once per event-loop pass.
 pub fn broadcast(state: &mut Den) {
-    state.hidden.retain(|(w, ..)| w.alive());
+    state.hidden.retain(|h| h.window.alive());
     if state.ipc.clients.is_empty() {
         return;
     }
@@ -97,20 +99,16 @@ pub fn broadcast(state: &mut Den) {
 
 fn snapshot(state: &Den) -> State {
     let focused = state.seat.get_keyboard().and_then(|k| k.current_focus());
-    let info = |w: &Window, workspace: usize| {
-        let toplevel = w.toplevel()?;
-        let (app_id, title) = with_states(toplevel.wl_surface(), |s| {
-            let data = s.data_map.get::<XdgToplevelSurfaceData>()?.lock().ok()?;
-            Some((data.app_id.clone().unwrap_or_default(), data.title.clone().unwrap_or_default()))
-        })?;
-        let focused = focused.as_ref() == Some(toplevel.wl_surface());
-        Some(WindowInfo { id: window_id(w), app_id, title, workspace, focused })
+    let info = |w: &Window, workspace: usize, minimized: bool| {
+        let (app_id, title) = toplevel_info(w)?;
+        let focused = focused.as_ref() == Some(w.toplevel()?.wl_surface());
+        Some(WindowInfo { id: window_id(w), app_id, title, workspace, focused, minimized })
     };
     let mut windows: Vec<WindowInfo> = state
         .space
         .elements()
-        .filter_map(|w| info(w, state.workspace))
-        .chain(state.hidden.iter().filter_map(|(w, ws, _)| info(w, *ws)))
+        .filter_map(|w| info(w, state.workspace, false))
+        .chain(state.hidden.iter().filter_map(|h| info(&h.window, h.workspace, h.minimized)))
         .collect();
     windows.sort_by_key(|w| w.id);
     State { workspaces: WORKSPACES, active: state.workspace, windows }

@@ -9,13 +9,16 @@ use std::{
 };
 
 use smithay::{
-    delegate_compositor, delegate_data_device, delegate_dmabuf, delegate_layer_shell, delegate_output, delegate_seat,
+    delegate_compositor, delegate_cursor_shape, delegate_data_device, delegate_dmabuf, delegate_layer_shell, delegate_output, delegate_seat,
     delegate_shm, delegate_xdg_decoration, delegate_xdg_shell,
     desktop::{
         find_popup_root_surface, get_popup_toplevel_coords, layer_map_for_output, LayerSurface, PopupKind,
         PopupManager, Space, Window, WindowSurfaceType,
     },
-    input::{pointer::CursorImageStatus, Seat, SeatHandler, SeatState},
+    input::{
+        pointer::{CursorIcon, CursorImageStatus},
+        Seat, SeatHandler, SeatState,
+    },
     output::Output,
     reexports::{
         calloop::{generic::Generic, EventLoop, Interest, LoopSignal, Mode, PostAction},
@@ -30,6 +33,8 @@ use smithay::{
     utils::{Logical, Point, Serial, SERIAL_COUNTER},
     wayland::{
         buffer::BufferHandler,
+        cursor_shape::CursorShapeManagerState,
+        tablet_manager::TabletSeatHandler,
         dmabuf::{DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier},
         compositor::{get_parent, is_sync_subsurface, with_states, CompositorClientState, CompositorHandler, CompositorState},
         output::{OutputHandler, OutputManagerState},
@@ -65,8 +70,12 @@ pub struct Den {
     pub moving: Option<(Window, Point<f64, Logical>)>,
     /// Active workspace; its windows are mapped in `space`.
     pub workspace: usize,
-    /// Windows on other workspaces, with their workspace and position.
-    pub hidden: Vec<(Window, usize, Point<i32, Logical>)>,
+    /// Windows on other workspaces or minimised.
+    pub hidden: Vec<crate::windows::Hidden>,
+    pub resizing: Option<crate::windows::Resize>,
+    /// Cursor the focused client asked for, and ours while over title bars and borders.
+    pub cursor_status: CursorImageStatus,
+    pub cursor_override: Option<CursorIcon>,
     pub ipc: crate::ipc::Ipc,
 
     pub compositor_state: CompositorState,
@@ -76,6 +85,7 @@ pub struct Den {
     pub layer_shell_state: WlrLayerShellState,
     pub shm_state: ShmState,
     pub _output_manager_state: OutputManagerState,
+    pub _cursor_shape_state: CursorShapeManagerState,
     pub seat_state: SeatState<Self>,
     pub data_device_state: DataDeviceState,
     pub dmabuf_state: DmabufState,
@@ -117,6 +127,10 @@ impl Den {
             moving: None,
             workspace: 0,
             hidden: Vec::new(),
+            resizing: None,
+            cursor_status: CursorImageStatus::default_named(),
+            cursor_override: None,
+            _cursor_shape_state: CursorShapeManagerState::new::<Self>(&dh),
             ipc: Default::default(),
             compositor_state: CompositorState::new::<Self>(&dh),
             xdg_shell_state: XdgShellState::new::<Self>(&dh),
@@ -138,7 +152,7 @@ impl Den {
     /// The window (on any workspace) whose toplevel is `surface`.
     pub fn window_for(&self, surface: &WlSurface) -> Option<Window> {
         let is = |w: &Window| w.toplevel().is_some_and(|t| t.wl_surface() == surface);
-        self.space.elements().find(|w| is(w)).or_else(|| self.hidden.iter().map(|(w, ..)| w).find(|w| is(w))).cloned()
+        self.space.elements().find(|w| is(w)).or_else(|| self.hidden.iter().map(|h| &h.window).find(|w| is(w))).cloned()
     }
 
     /// Starts a client on our sockets; the thread reaps it when it exits.
@@ -160,49 +174,6 @@ impl Den {
         match cmd {
             den_ipc::Command::Focus(id) => self.activate(id),
             den_ipc::Command::Workspace(n) => self.switch_workspace(n),
-        }
-    }
-
-    /// Hides the current workspace's windows and shows workspace `n`'s, keeping their stacking.
-    pub fn switch_workspace(&mut self, n: usize) {
-        if n == self.workspace || n >= WORKSPACES {
-            return;
-        }
-        for w in self.space.elements().cloned().collect::<Vec<_>>() {
-            let loc = self.space.element_location(&w).unwrap_or_default();
-            self.space.unmap_elem(&w);
-            self.hidden.push((w, self.workspace, loc));
-        }
-        self.workspace = n;
-        let (show, keep) = std::mem::take(&mut self.hidden).into_iter().partition::<Vec<_>, _>(|(_, ws, _)| *ws == n);
-        self.hidden = keep;
-        for (w, _, loc) in show {
-            self.space.map_element(w, loc, false);
-        }
-        let top = self.space.elements().last().cloned();
-        self.focus(top.as_ref());
-    }
-
-    pub fn move_to_workspace(&mut self, window: &Window, n: usize) {
-        if n == self.workspace || n >= WORKSPACES {
-            return;
-        }
-        let loc = self.space.element_location(window).unwrap_or_default();
-        self.space.unmap_elem(window);
-        self.hidden.push((window.clone(), n, loc));
-        let top = self.space.elements().last().cloned();
-        self.focus(top.as_ref());
-    }
-
-    /// Brings a window forward by id, switching to its workspace first.
-    pub fn activate(&mut self, id: u32) {
-        let hidden_on = self.hidden.iter().find(|(w, ..)| window_id(w) == id).map(|(_, ws, _)| *ws);
-        if let Some(ws) = hidden_on {
-            self.switch_workspace(ws);
-        }
-        let window = self.space.elements().find(|w| window_id(w) == id).cloned();
-        if let Some(w) = window {
-            self.focus(Some(&w));
         }
     }
 
@@ -318,6 +289,9 @@ impl CompositorHandler for Den {
             }
             if let Some(window) = self.window_for(&root) {
                 window.on_commit();
+                self.place_new(&window);
+                self.resize_commit(&window);
+                self.fix_bar_overlap(&window);
             }
         }
 
@@ -380,12 +354,11 @@ impl XdgShellHandler for Den {
     }
 
     fn new_toplevel(&mut self, surface: ToplevelSurface) {
-        // Cascade new windows inside the area the bar and other layers leave free.
+        // Bounds tell the client how much room there is; `place_new` centres it once it has a size.
         let zone = layer_map_for_output(&self.output()).non_exclusive_zone();
-        let step = (self.space.elements().count() % 8) as i32 * 40;
-        let loc = (zone.loc.x + 80 + step, zone.loc.y + 40 + TITLE_H + step);
+        surface.with_pending_state(|s| s.bounds = Some((zone.size.w, zone.size.h - TITLE_H).into()));
         let window = Window::new_wayland_window(surface);
-        self.space.map_element(window.clone(), loc, true);
+        self.space.map_element(window.clone(), zone.loc, true);
         self.focus(Some(&window));
     }
 
@@ -409,6 +382,18 @@ impl XdgShellHandler for Den {
         let pointer = self.seat.get_pointer().expect("pointer");
         let loc = self.space.element_location(&window).unwrap_or_default();
         self.moving = Some((window, pointer.current_location() - loc.to_f64()));
+    }
+
+    fn resize_request(&mut self, surface: ToplevelSurface, _seat: wl_seat::WlSeat, _serial: Serial, edges: xdg_toplevel::ResizeEdge) {
+        let Some(window) = self.window_for(surface.wl_surface()) else { return };
+        let pos = self.seat.get_pointer().expect("pointer").current_location();
+        self.start_resize(&window, edges, pos);
+    }
+
+    fn minimize_request(&mut self, surface: ToplevelSurface) {
+        if let Some(window) = self.window_for(surface.wl_surface()) {
+            self.minimize(&window);
+        }
     }
 
     fn maximize_request(&mut self, surface: ToplevelSurface) {
@@ -478,7 +463,9 @@ impl SeatHandler for Den {
         &mut self.seat_state
     }
 
-    fn cursor_image(&mut self, _seat: &Seat<Self>, _image: CursorImageStatus) {}
+    fn cursor_image(&mut self, _seat: &Seat<Self>, image: CursorImageStatus) {
+        self.cursor_status = image;
+    }
 
     fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
         let client = focused.and_then(|s| self.display_handle.get_client(s.id()).ok());
@@ -497,6 +484,7 @@ impl DataDeviceHandler for Den {
 impl ClientDndGrabHandler for Den {}
 impl ServerDndGrabHandler for Den {}
 impl OutputHandler for Den {}
+impl TabletSeatHandler for Den {}
 
 delegate_compositor!(Den);
 delegate_shm!(Den);
@@ -507,3 +495,4 @@ delegate_layer_shell!(Den);
 delegate_seat!(Den);
 delegate_data_device!(Den);
 delegate_output!(Den);
+delegate_cursor_shape!(Den);

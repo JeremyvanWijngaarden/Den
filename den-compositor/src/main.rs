@@ -9,6 +9,8 @@ mod input;
 mod ipc;
 mod render;
 mod state;
+mod text;
+mod windows;
 
 use smithay::reexports::{calloop::EventLoop, wayland_server::Display};
 

@@ -17,6 +17,7 @@ use smithay::{
         winit::{self, WinitEvent},
     },
     desktop::{layer_map_for_output, Window},
+    input::pointer::{CursorIcon, CursorImageStatus},
     output::{Mode, Output, PhysicalProperties, Subpixel},
     reexports::calloop::EventLoop,
     render_elements,
@@ -62,6 +63,7 @@ pub fn init_winit(event_loop: &mut EventLoop<Den>, state: &mut Den) -> Result<()
         None => state.dmabuf_state.create_global::<Den>(&state.display_handle, formats),
     };
 
+    let mut shown_cursor = Some(CursorIcon::Default);
     event_loop.handle().insert_source(winit, move |event, _, state| match event {
         WinitEvent::Resized { size, .. } => {
             output.change_current_state(Some(Mode { size, refresh: 60_000 }), None, None, None);
@@ -78,6 +80,24 @@ pub fn init_winit(event_loop: &mut EventLoop<Den>, state: &mut Den) -> Result<()
                 }
             }
             let _ = backend.submit(Some(&[Rectangle::from_size(size)]));
+
+            // Nested, so the host draws the cursor; we only tell it which one.
+            let wanted = state.cursor_override.or(match &state.cursor_status {
+                CursorImageStatus::Named(icon) => Some(*icon),
+                // shortcut: custom cursor images show the arrow; render them once Den draws its own cursor (DRM backend).
+                CursorImageStatus::Surface(_) => Some(CursorIcon::Default),
+                CursorImageStatus::Hidden => None,
+            });
+            if wanted != shown_cursor {
+                match wanted {
+                    Some(icon) => {
+                        backend.window().set_cursor_visible(true);
+                        backend.window().set_cursor(icon);
+                    }
+                    None => backend.window().set_cursor_visible(false),
+                }
+                shown_cursor = wanted;
+            }
 
             let time = state.start_time.elapsed();
             for window in state.space.elements() {
@@ -123,7 +143,8 @@ fn frame_elements(state: &Den, renderer: &mut GlesRenderer, output: &Output) -> 
         out.extend(elems.into_iter().map(DenElement::Surface));
         if deco::is_ssd(window) {
             // The bar sits above the window, so draw order inside this window doesn't matter.
-            out.extend(deco::elements(renderer, window, loc, active, scale));
+            let title = crate::windows::toplevel_info(window).map(|(_, t)| t).unwrap_or_default();
+            out.extend(deco::elements(renderer, window, loc, active, scale, &title));
         }
     }
 

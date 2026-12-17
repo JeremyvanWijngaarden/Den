@@ -5,17 +5,35 @@ use smithay::{
         AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, InputBackend, InputEvent, KeyState,
         KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent,
     },
+    desktop::Window,
     input::{
         keyboard::{keysyms, FilterResult},
-        pointer::{AxisFrame, ButtonEvent, MotionEvent},
+        pointer::{AxisFrame, ButtonEvent, CursorIcon, MotionEvent},
     },
-    utils::SERIAL_COUNTER,
+    reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::ResizeEdge,
+    utils::{Logical, Point, SERIAL_COUNTER},
+    wayland::shell::wlr_layer::Layer,
 };
 
 use crate::{
     deco::{self, Hit},
     state::Den,
 };
+
+/// What a pointer is on, outside a window's own surfaces.
+enum FrameHit {
+    Edge(ResizeEdge),
+    Bar(Hit),
+}
+
+fn edge_cursor(edge: ResizeEdge) -> CursorIcon {
+    match edge {
+        ResizeEdge::Top | ResizeEdge::Bottom => CursorIcon::NsResize,
+        ResizeEdge::Left | ResizeEdge::Right => CursorIcon::EwResize,
+        ResizeEdge::TopLeft | ResizeEdge::BottomRight => CursorIcon::NwseResize,
+        _ => CursorIcon::NeswResize,
+    }
+}
 
 enum Action {
     Spawn(&'static str),
@@ -73,9 +91,12 @@ impl Den {
                 let Some(geo) = self.space.output_geometry(&output) else { return };
                 let pos = event.position_transformed(geo.size) + geo.loc.to_f64();
                 if let Some((window, grab)) = self.moving.clone() {
-                    self.space.map_element(window, (pos - grab).to_i32_round(), true);
+                    let loc = self.keep_bar_visible(&window, (pos - grab).to_i32_round());
+                    self.space.map_element(window, loc, true);
                 }
+                self.resize_motion(pos);
                 let under = self.surface_under(pos);
+                self.cursor_override = self.our_cursor(pos, under.is_some());
                 let pointer = self.seat.get_pointer().expect("pointer");
                 pointer.motion(self, under, &MotionEvent { location: pos, serial: SERIAL_COUNTER.next_serial(), time: event.time_msec() });
                 pointer.frame(self);
@@ -86,6 +107,7 @@ impl Den {
                 let state = event.state();
                 if state == ButtonState::Released {
                     self.moving = None;
+                    self.end_resize();
                 } else if !pointer.is_grabbed() {
                     self.press(pointer.current_location());
                 }
@@ -116,27 +138,64 @@ impl Den {
         }
     }
 
-    /// Mouse press: title bar buttons, start a drag, or focus what was clicked.
-    fn press(&mut self, pos: smithay::utils::Point<f64, smithay::utils::Logical>) {
-        // Title bars first, top to bottom; a window body above a bar blocks it.
-        for window in self.space.elements().rev().cloned().collect::<Vec<_>>() {
-            let Some(loc) = self.space.element_location(&window) else { continue };
-            if deco::is_ssd(&window) {
-                if let Some(hit) = deco::hit(&window, loc, pos) {
-                    self.focus(Some(&window));
-                    match hit {
-                        Hit::Close => window.toplevel().expect("wayland window").send_close(),
-                        Hit::Maximize => self.toggle_maximize(&window),
-                        // shortcut: minimise does nothing until the dock can restore windows.
-                        Hit::Minimize => {}
-                        Hit::Bar => self.moving = Some((window.clone(), pos - loc.to_f64())),
-                    }
-                    return;
+    /// Title bar or resize border under `pos`, topmost window first; a window body or a
+    /// bar/dock layer above it blocks it.
+    fn frame_hit(&self, pos: Point<f64, Logical>) -> Option<(Window, Point<i32, Logical>, FrameHit)> {
+        let over_layer = self
+            .surface_under(pos)
+            .and_then(|(s, _)| self.layer_for(&s))
+            .is_some_and(|l| matches!(l.layer(), Layer::Top | Layer::Overlay));
+        if over_layer {
+            return None;
+        }
+        for window in self.space.elements().rev() {
+            let Some(loc) = self.space.element_location(window) else { continue };
+            if deco::is_ssd(window) {
+                if let Some(edge) = deco::edge_at(deco::frame_rect(window, loc), pos) {
+                    return Some((window.clone(), loc, FrameHit::Edge(edge)));
+                }
+                if let Some(hit) = deco::hit(window, loc, pos) {
+                    return Some((window.clone(), loc, FrameHit::Bar(hit)));
                 }
             }
-            if self.space.element_bbox(&window).is_some_and(|b| b.to_f64().contains(pos)) {
-                break;
+            if self.space.element_bbox(window).is_some_and(|b| b.to_f64().contains(pos)) {
+                return None;
             }
+        }
+        None
+    }
+
+    /// The cursor Den shows itself; None leaves it to the client under the pointer.
+    fn our_cursor(&self, pos: Point<f64, Logical>, over_client: bool) -> Option<CursorIcon> {
+        if self.is_resizing() {
+            return self.cursor_override;
+        }
+        if self.moving.is_some() {
+            return Some(CursorIcon::Grabbing);
+        }
+        match self.frame_hit(pos) {
+            Some((.., FrameHit::Edge(edge))) => Some(edge_cursor(edge)),
+            Some(_) => Some(CursorIcon::Default),
+            None if !over_client => Some(CursorIcon::Default),
+            None => None,
+        }
+    }
+
+    /// Mouse press: resize borders, title bar buttons, start a drag, or focus what was clicked.
+    fn press(&mut self, pos: Point<f64, Logical>) {
+        if let Some((window, loc, hit)) = self.frame_hit(pos) {
+            self.focus(Some(&window));
+            match hit {
+                FrameHit::Edge(edge) => {
+                    self.cursor_override = Some(edge_cursor(edge));
+                    self.start_resize(&window, edge, pos);
+                }
+                FrameHit::Bar(Hit::Close) => window.toplevel().expect("wayland window").send_close(),
+                FrameHit::Bar(Hit::Maximize) => self.toggle_maximize(&window),
+                FrameHit::Bar(Hit::Minimize) => self.minimize(&window),
+                FrameHit::Bar(Hit::Bar) => self.moving = Some((window.clone(), pos - loc.to_f64())),
+            }
+            return;
         }
 
         match self.surface_under(pos) {

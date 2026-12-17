@@ -1,0 +1,246 @@
+//! Window management: workspaces, minimising, interactive resize and first placement.
+
+use smithay::{
+    desktop::{layer_map_for_output, Window},
+    reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::{self, ResizeEdge},
+    utils::{Logical, Point, Size},
+    wayland::{compositor::with_states, shell::xdg::XdgToplevelSurfaceData},
+};
+
+use crate::{
+    deco::{self, TITLE_H},
+    state::{window_id, Den, WORKSPACES},
+};
+
+const MIN_SIZE: (i32, i32) = (240, 120);
+
+/// A window that is not in the space: on another workspace, or minimised.
+pub struct Hidden {
+    pub window: Window,
+    pub workspace: usize,
+    pub loc: Point<i32, Logical>,
+    pub minimized: bool,
+}
+
+/// An interactive resize, from the moment the pointer grabs an edge until the client's last commit.
+pub struct Resize {
+    window: Window,
+    edges: u32,
+    start_pos: Point<f64, Logical>,
+    start_loc: Point<i32, Logical>,
+    start_size: Size<i32, Logical>,
+    released: bool,
+}
+
+// xdg_toplevel resize edges are bit flags.
+const TOP: u32 = 1;
+const BOTTOM: u32 = 2;
+const LEFT: u32 = 4;
+const RIGHT: u32 = 8;
+
+/// Marks windows that already got their first position.
+struct Placed;
+
+/// (app_id, title) of a window.
+pub fn toplevel_info(window: &Window) -> Option<(String, String)> {
+    with_states(window.toplevel()?.wl_surface(), |s| {
+        let data = s.data_map.get::<XdgToplevelSurfaceData>()?.lock().ok()?;
+        Some((data.app_id.clone().unwrap_or_default(), data.title.clone().unwrap_or_default()))
+    })
+}
+
+/// New size for a resize that started at `start` and has moved by `delta`.
+fn resized(start: Size<i32, Logical>, edges: u32, delta: Point<f64, Logical>) -> Size<i32, Logical> {
+    let (dx, dy) = (delta.x.round() as i32, delta.y.round() as i32);
+    let mut w = start.w;
+    let mut h = start.h;
+    if edges & LEFT != 0 {
+        w -= dx;
+    }
+    if edges & RIGHT != 0 {
+        w += dx;
+    }
+    if edges & TOP != 0 {
+        h -= dy;
+    }
+    if edges & BOTTOM != 0 {
+        h += dy;
+    }
+    (w.max(MIN_SIZE.0), h.max(MIN_SIZE.1)).into()
+}
+
+impl Den {
+    fn focus_top(&mut self) {
+        let top = self.space.elements().last().cloned();
+        self.focus(top.as_ref());
+    }
+
+    fn hide(&mut self, window: &Window, workspace: usize, minimized: bool) {
+        let loc = self.space.element_location(window).unwrap_or_default();
+        self.space.unmap_elem(window);
+        self.hidden.push(Hidden { window: window.clone(), workspace, loc, minimized });
+    }
+
+    /// Hides the current workspace's windows and shows workspace `n`'s, keeping their stacking.
+    pub fn switch_workspace(&mut self, n: usize) {
+        if n == self.workspace || n >= WORKSPACES {
+            return;
+        }
+        for w in self.space.elements().cloned().collect::<Vec<_>>() {
+            self.hide(&w, self.workspace, false);
+        }
+        self.workspace = n;
+        let (show, keep): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.hidden).into_iter().partition(|h| h.workspace == n && !h.minimized);
+        self.hidden = keep;
+        for h in show {
+            self.space.map_element(h.window, h.loc, false);
+        }
+        self.focus_top();
+    }
+
+    pub fn move_to_workspace(&mut self, window: &Window, n: usize) {
+        if n != self.workspace && n < WORKSPACES {
+            self.hide(window, n, false);
+            self.focus_top();
+        }
+    }
+
+    pub fn minimize(&mut self, window: &Window) {
+        self.hide(window, self.workspace, true);
+        self.focus_top();
+    }
+
+    /// Brings a window forward by id: un-minimises it and switches to its workspace if needed.
+    pub fn activate(&mut self, id: u32) {
+        if let Some(i) = self.hidden.iter().position(|h| window_id(&h.window) == id) {
+            self.hidden[i].minimized = false;
+            if self.hidden[i].workspace == self.workspace {
+                let h = self.hidden.remove(i);
+                self.space.map_element(h.window, h.loc, false);
+            } else {
+                self.switch_workspace(self.hidden[i].workspace);
+            }
+        }
+        let window = self.space.elements().find(|w| window_id(w) == id).cloned();
+        if let Some(w) = window {
+            self.focus(Some(&w));
+        }
+    }
+
+    pub fn start_resize(&mut self, window: &Window, edges: ResizeEdge, pos: Point<f64, Logical>) {
+        let Some(toplevel) = window.toplevel() else { return };
+        if toplevel.current_state().states.contains(xdg_toplevel::State::Maximized) {
+            return;
+        }
+        toplevel.with_pending_state(|s| s.states.set(xdg_toplevel::State::Resizing));
+        toplevel.send_pending_configure();
+        self.resizing = Some(Resize {
+            window: window.clone(),
+            edges: u32::from(edges),
+            start_pos: pos,
+            start_loc: self.space.element_location(window).unwrap_or_default(),
+            start_size: window.geometry().size,
+            released: false,
+        });
+    }
+
+    pub fn resize_motion(&mut self, pos: Point<f64, Logical>) {
+        let Some(r) = self.resizing.as_ref().filter(|r| !r.released) else { return };
+        let size = resized(r.start_size, r.edges, pos - r.start_pos);
+        if let Some(toplevel) = r.window.toplevel() {
+            toplevel.with_pending_state(|s| s.size = Some(size));
+            toplevel.send_pending_configure();
+        }
+    }
+
+    pub fn end_resize(&mut self) {
+        let Some(r) = self.resizing.as_mut() else { return };
+        r.released = true;
+        if let Some(toplevel) = r.window.toplevel() {
+            toplevel.with_pending_state(|s| s.states.unset(xdg_toplevel::State::Resizing));
+            toplevel.send_pending_configure();
+        }
+    }
+
+    pub fn is_resizing(&self) -> bool {
+        self.resizing.as_ref().is_some_and(|r| !r.released)
+    }
+
+    /// On commit: keep the edge opposite the grabbed one still, since the new size only lands now.
+    pub fn resize_commit(&mut self, window: &Window) {
+        let Some(r) = self.resizing.as_ref().filter(|r| &r.window == window) else { return };
+        let size = window.geometry().size;
+        let mut loc = r.start_loc;
+        if r.edges & LEFT != 0 {
+            loc.x += r.start_size.w - size.w;
+        }
+        if r.edges & TOP != 0 {
+            loc.y += r.start_size.h - size.h;
+        }
+        let done = r.released;
+        if self.space.element_location(window).is_some() {
+            self.space.map_element(window.clone(), loc, false);
+        }
+        if done {
+            self.resizing = None;
+        }
+    }
+
+    /// `loc` moved down if needed so the window's title bar stays below the bar and reachable.
+    pub fn keep_bar_visible(&self, window: &Window, loc: Point<i32, Logical>) -> Point<i32, Logical> {
+        let zone = layer_map_for_output(&self.output()).non_exclusive_zone();
+        let top = zone.loc.y + if deco::is_ssd(window) { TITLE_H } else { 0 };
+        (loc.x, loc.y.max(top)).into()
+    }
+
+    /// On commit: a window that switched to server-side decorations after it was placed may
+    /// now have its title bar under the top bar.
+    pub fn fix_bar_overlap(&mut self, window: &Window) {
+        let Some(loc) = self.space.element_location(window) else { return };
+        let fixed = self.keep_bar_visible(window, loc);
+        if fixed != loc && self.moving.is_none() {
+            self.space.map_element(window.clone(), fixed, false);
+        }
+    }
+
+    /// On a window's first commit with a size: shrink it to fit the free area, then centre it,
+    /// stepping each further window a little so they don't stack exactly.
+    pub fn place_new(&mut self, window: &Window) {
+        let Some(toplevel) = window.toplevel() else { return };
+        let size = window.geometry().size;
+        if size.w <= 0 || size.h <= 0 || !window.user_data().insert_if_missing(|| Placed) {
+            return;
+        }
+        if toplevel.current_state().states.contains(xdg_toplevel::State::Maximized) {
+            return;
+        }
+        let zone = layer_map_for_output(&self.output()).non_exclusive_zone();
+        let bar = if deco::is_ssd(window) { TITLE_H } else { 0 };
+        let room: Size<i32, Logical> = (zone.size.w, zone.size.h - bar).into();
+        let fit: Size<i32, Logical> = (size.w.min(room.w), size.h.min(room.h)).into();
+        if fit != size {
+            toplevel.with_pending_state(|s| s.size = Some(fit));
+            toplevel.send_pending_configure();
+        }
+        let step = (self.space.elements().filter(|w| *w != window).count() % 6) as i32 * 32;
+        let x = (zone.loc.x + (room.w - fit.w) / 2 + step).min(zone.loc.x + room.w - fit.w);
+        let y = (zone.loc.y + bar + (room.h - fit.h) / 2 + step).min(zone.loc.y + bar + room.h - fit.h);
+        self.space.map_element(window.clone(), (x, y), false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resize_math() {
+        let start: Size<i32, Logical> = (800, 600).into();
+        assert_eq!(resized(start, RIGHT | BOTTOM, (50.0, 20.0).into()), (850, 620).into());
+        assert_eq!(resized(start, LEFT, (50.0, 20.0).into()), (750, 600).into());
+        assert_eq!(resized(start, TOP | LEFT, (-10.0, -30.0).into()), (810, 630).into());
+        assert_eq!(resized(start, LEFT, (2000.0, 0.0).into()), (MIN_SIZE.0, 600).into());
+        assert_eq!(u32::from(ResizeEdge::TopLeft), TOP | LEFT, "protocol edges are bit flags");
+    }
+}
