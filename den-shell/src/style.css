@@ -1,0 +1,99 @@
+/* Den "Pine" theme, taken from the design canvas. Blur comes from the compositor, not GTK. */
+
+window.den {
+  background: transparent;
+  color: #ecefed;
+  font-family: Inter, system-ui, sans-serif;
+  font-size: 13px;
+}
+
+window.den button {
+  background: none;
+  border: none;
+  box-shadow: none;
+  min-width: 0;
+  min-height: 0;
+  padding: 0;
+  color: #ecefed;
+}
+
+/* ---- top bar ---- */
+.bar {
+  min-height: 32px;
+  padding: 0 14px;
+  background-color: rgba(8, 18, 16, 0.5);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+.bar .bar-btn { min-width: 30px; min-height: 26px; border-radius: 6px; }
+.bar .bar-btn:hover { background-color: rgba(255, 255, 255, 0.1); }
+.bar .bar-btn.on { background-color: rgba(255, 255, 255, 0.18); }
+.app-name { padding: 0 8px; font-weight: 700; }
+.menu-item { padding: 0 8px; font-weight: 500; color: #e3e7e5; }
+.clock { padding: 0 6px 0 8px; font-weight: 500; font-feature-settings: "tnum"; }
+
+.workspaces { padding: 3px; border-radius: 8px; background-color: rgba(255, 255, 255, 0.08); }
+.workspaces > box { min-width: 8px; min-height: 8px; border-radius: 4px; }
+.ws-active { min-width: 22px; background-color: #6fbf9a; }
+.ws { background-color: rgba(255, 255, 255, 0.45); }
+.ws-empty { background-color: rgba(255, 255, 255, 0.2); }
+
+/* ---- dock ---- */
+.dock {
+  padding: 8px 10px 10px;
+  border-radius: 24px;
+  background-color: rgba(26, 36, 33, 0.5);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+}
+window.den .tile, .calendar {
+  min-width: 54px;
+  min-height: 54px;
+  border-radius: 14px;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.3);
+}
+window.den .tile:hover { filter: brightness(1.15); }
+window.den .tile-dark { border: 1px solid rgba(255, 255, 255, 0.18); }
+window.den .tile-place { background-color: rgba(255, 255, 255, 0.12); box-shadow: none; }
+.dock-dot { min-height: 4px; }
+.dock-sep { min-width: 1px; min-height: 46px; margin: 0 4px; background-color: rgba(255, 255, 255, 0.2); }
+.calendar { background-color: #f4f6f5; }
+.cal-month {
+  padding: 3px 0 2px;
+  border-radius: 14px 14px 0 0;
+  background-color: #c8423b;
+  color: #ffffff;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+}
+.cal-day { font-size: 25px; font-weight: 600; color: #1d2321; }
+
+/* ---- control center ---- */
+.cc {
+  min-width: 316px;
+  padding: 12px;
+  border-radius: 20px;
+  background-color: rgba(30, 38, 36, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+}
+.card { padding: 10px; border-radius: 14px; background-color: rgba(255, 255, 255, 0.08); }
+.slider-card { padding: 10px 12px 12px; }
+.title { font-size: 12px; font-weight: 600; }
+.sub { font-size: 11px; color: #b3bbb7; }
+.small { font-size: 10.5px; font-weight: 600; }
+
+.circle { min-width: 30px; min-height: 30px; border-radius: 15px; background-color: rgba(255, 255, 255, 0.14); }
+.circle.on { background-color: #6fbf9a; }
+
+window.den .card-btn { padding: 10px; border-radius: 14px; background-color: rgba(255, 255, 255, 0.08); }
+window.den .cc-tile { min-height: 68px; padding: 6px; border-radius: 14px; background-color: rgba(255, 255, 255, 0.08); }
+window.den .card-btn.on, window.den .cc-tile.on { background-color: rgba(111, 191, 154, 0.35); }
+window.den .card-btn:hover, window.den .cc-tile:hover { background-color: rgba(255, 255, 255, 0.14); }
+
+scale.cc-slider { padding: 0; margin: 0; }
+window.den scale.cc-slider trough { border: none; min-height: 22px; border-radius: 11px; background-color: rgba(255, 255, 255, 0.14); }
+window.den scale.cc-slider trough highlight { border: none; margin: 0; background-image: none; min-height: 22px; border-radius: 11px; background-color: #f2f5f3; }
+scale.cc-slider slider { min-width: 0; min-height: 0; margin: 0; padding: 0; background: none; border: none; box-shadow: none; }
+
+.art { min-width: 48px; min-height: 48px; border-radius: 10px; background-color: #6fbf9a; }
+window.den .round-btn { min-width: 32px; min-height: 32px; border-radius: 16px; }
+window.den .round-btn:hover { background-color: rgba(255, 255, 255, 0.1); }

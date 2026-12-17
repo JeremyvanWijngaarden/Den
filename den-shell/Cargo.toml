@@ -1,0 +1,8 @@
+[package]
+name = "den-shell"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+gtk = { package = "gtk4", version = "0.11", features = ["v4_22"] }
+gtk4-layer-shell = "0.9"
