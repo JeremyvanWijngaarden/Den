@@ -59,6 +59,26 @@ pub fn send_scale(surface: &WlSurface, states: &SurfaceData, output: &Output) {
     smithay::wayland::compositor::send_surface_state(surface, states, scale.integer_scale(), output.current_transform());
 }
 
+/// Every mode a screen's connector offers, as `ScreenInfo::modes` lists them; only DRM screens have it.
+pub struct Modes(pub Vec<[i32; 3]>);
+
+/// `display.<connector>.mode`: `WxH@mHz` or `WxH`.
+fn parse_mode(s: &str) -> Option<(i32, i32, Option<i32>)> {
+    let (size, refresh) = match s.split_once('@') {
+        Some((size, r)) => (size, Some(r.trim().parse().ok()?)),
+        None => (s, None),
+    };
+    let (w, h) = size.split_once('x')?;
+    Some((w.trim().parse().ok()?, h.trim().parse().ok()?, refresh))
+}
+
+/// The wanted mode among `offered` (highest first): exact, else the highest refresh at that size.
+pub fn pick_mode(wanted: &str, offered: &[[i32; 3]]) -> Option<[i32; 3]> {
+    let (w, h, refresh) = parse_mode(wanted)?;
+    let sized = || offered.iter().filter(|m| m[0] == w && m[1] == h);
+    sized().find(|m| Some(m[2]) == refresh).or_else(|| sized().next()).copied()
+}
+
 impl Den {
     /// A new screen starts at its saved scale.
     pub fn apply_saved_scale(&mut self, output: &Output) {
@@ -102,5 +122,17 @@ mod tests {
     fn parses_scales() {
         let s = "# mine\neDP-1 = 1.25\nHDMI-A-1=2 # tv\nbad = x\nhuge = 9\n = 1\n";
         assert_eq!(parse(s), vec![("eDP-1".to_owned(), 1.25), ("HDMI-A-1".to_owned(), 2.0)]);
+    }
+
+    #[test]
+    fn picks_modes() {
+        let offered = [[2560, 1600, 120000], [2560, 1600, 60000], [1920, 1200, 59950]];
+        assert_eq!(pick_mode("2560x1600@60000", &offered), Some([2560, 1600, 60000]));
+        assert_eq!(pick_mode("2560x1600", &offered), Some([2560, 1600, 120000]));
+        assert_eq!(pick_mode("2560x1600@90000", &offered), Some([2560, 1600, 120000]), "highest at that size");
+        assert_eq!(pick_mode("1920x1200@60000", &offered), Some([1920, 1200, 59950]));
+        assert_eq!(pick_mode("800x600", &offered), None);
+        assert_eq!(pick_mode("2560x1600@fast", &offered), None);
+        assert_eq!(pick_mode("big", &offered), None);
     }
 }

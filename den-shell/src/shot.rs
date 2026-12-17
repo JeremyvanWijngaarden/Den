@@ -46,7 +46,7 @@ pub fn pick(app: &gtk::Application, hub: &Rc<Hub>) {
             cr.set_line_width(2.0);
             cr.rectangle(x as f64 - 1.0, y as f64 - 1.0, w as f64 + 2.0, h as f64 + 2.0);
             let _ = cr.stroke();
-            cr.select_font_face("Inter", gtk::cairo::FontSlant::Normal, gtk::cairo::FontWeight::Bold);
+            cr.select_font_face(&super::conf::with(super::conf::font), gtk::cairo::FontSlant::Normal, gtk::cairo::FontWeight::Bold);
             cr.set_font_size(12.0);
             cr.set_source_rgb(0xec as f64 / 255.0, 0xef as f64 / 255.0, 0xed as f64 / 255.0);
             cr.move_to(x as f64, if y > 24 { y as f64 - 8.0 } else { (y + h) as f64 + 18.0 });

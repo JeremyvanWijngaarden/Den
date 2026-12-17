@@ -2,16 +2,18 @@
 //! `den-shell --lock` is the lock screen instead (started by den-compositor).
 
 mod apps;
+mod conf;
 mod lock;
 mod notify;
 mod osd;
 mod panels;
 mod shot;
 mod tray;
+mod wallpaper;
 
 use gtk::prelude::*;
 use gtk::{gio, glib, Align, Orientation};
-use den_ipc::{Command as DenCommand, State};
+use den_ipc::{settings::Settings, Command as DenCommand, State};
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use std::cell::{Cell, RefCell};
 use std::io::{BufRead, BufReader, Write};
@@ -64,12 +66,15 @@ fn main() -> glib::ExitCode {
     let app = gtk::Application::builder().application_id("dev.den.Shell").flags(gio::ApplicationFlags::HANDLES_COMMAND_LINE).build();
     app.connect_command_line(|app, cmd| {
         if app.windows().is_empty() {
+            conf::start();
             load_css();
+            follow_theme();
+            wallpaper::start(app);
             let hub = Hub::connect();
             hub.on_change(|state| REDUCE.set(state.reduce_motion));
             let notes = notify::Notes::start(app);
             let nc = notify::center(app, &notes);
-            let cc = control_center(app, &hub, &notes);
+            let cc = control_center(app, &hub);
             bar(app, &cc, &nc, &hub);
             let apps = apps::Apps::new(app);
             dock(app, &hub, &apps);
@@ -101,6 +106,9 @@ thread_local! {
     static APPS: RefCell<Option<Rc<apps::Apps>>> = const { RefCell::new(None) };
     /// The compositor link, for `den-shell --shot`.
     static HUB: RefCell<Option<Rc<Hub>>> = const { RefCell::new(None) };
+    /// `dock.size` and `dock.magnify`.
+    static DOCK_SIZE: Cell<f64> = const { Cell::new(54.0) };
+    static MAGNIFY: Cell<bool> = const { Cell::new(true) };
 }
 
 /// Plays the design's panel opening each time `w` appears: 160 ms grow from 96% and fade in,
@@ -113,21 +121,83 @@ fn panel_in(w: &impl IsA<gtk::Widget>) {
     });
 }
 
-fn load_css() {
-    let mut css = include_str!("style.css").to_owned();
+/// style.css with the accent, font and dock size from the settings, plus what is generated.
+fn css(s: &Settings) -> String {
+    let accent = conf::accent(s);
+    let rgb: Vec<String> = [1, 3, 5].iter().map(|&i| u8::from_str_radix(&accent[i..i + 2], 16).unwrap_or(0).to_string()).collect();
+    let mut css = include_str!("style.css")
+        .replace("#6fbf9a", &accent)
+        .replace("111, 191, 154", &rgb.join(", "))
+        .replace("font-family: Inter,", &format!("font-family: \"{}\",", conf::font(s)));
     for (i, (_, top, bottom, sheen, ..)) in DOCK_APPS.iter().enumerate() {
         css += &format!(
             "window.den .tile-{i} {{ background-image: linear-gradient(180deg, rgba(255, 255, 255, {sheen}), rgba(255, 255, 255, 0) 50%), linear-gradient(180deg, {top}, {bottom}); }}\n"
         );
     }
+    let n = s.num("dock.size", 54.0, 32.0, 80.0);
+    let k = n / 54.0;
+    css += &format!(
+        "window.den .tile, window.den .calendar {{ min-width: {n}px; min-height: {n}px; border-radius: {r:.0}px; }}\n\
+         .cal-day {{ font-size: {d:.0}px; }} .cal-month {{ font-size: {m:.1}px; }}\n\
+         .dock-sep {{ min-height: {sep}px; }} .dock.side .dock-sep {{ min-width: {sep}px; }}\n",
+        r = 13.0 * k,
+        d = 27.0 * k,
+        m = 9.0 * k,
+        sep = n - 10.0,
+    );
+    if !s.bool("dock.dots", true) {
+        css += ".dock-dot.running { background-color: transparent; }\n";
+    }
+    for (name, base, low, high) in wallpaper::BUILT_IN {
+        css += &format!(
+            ".wp-{name} {{ background-color: {base}; background-image: radial-gradient(circle farthest-side at 15% 90%, alpha({low}, 0.95), transparent), radial-gradient(circle farthest-side at 85% 10%, alpha({high}, 0.95), transparent); }}\n"
+        );
+    }
+    css
+}
+
+fn load_css() {
     let provider = gtk::CssProvider::new();
-    provider.load_from_string(&css);
     gtk::style_context_add_provider_for_display(
         &gtk::gdk::Display::default().expect("no display"),
         &provider,
         // Above the user's gtk.css (KDE writes Breeze there); every rule is scoped to window.den.
         gtk::STYLE_PROVIDER_PRIORITY_USER + 1,
     );
+    let last = RefCell::new(String::new());
+    conf::watch(move |s| {
+        let css = css(s);
+        if *last.borrow() != css {
+            provider.load_from_string(&css); // restyles everything, so only when it changed
+            *last.borrow_mut() = css;
+        }
+    });
+}
+
+/// Apps follow `appearance.theme`: GTK 4 and the portal (Chrome, Electron, libadwaita) read gsettings,
+/// GTK 3 its settings.ini. The shell itself stays dark.
+fn follow_theme() {
+    let last = Cell::new(None);
+    conf::watch_timed(move |s| {
+        let dark = conf::dark(s, conf::minute_of_day());
+        if last.replace(Some(dark)) == Some(dark) {
+            return;
+        }
+        run(&format!("gsettings set org.gnome.desktop.interface color-scheme {}", if dark { "prefer-dark" } else { "default" }));
+        let ini = glib::user_config_dir().join("gtk-3.0/settings.ini");
+        let text = std::fs::read_to_string(&ini).unwrap_or_default();
+        let _ = std::fs::create_dir_all(ini.parent().expect("has a parent"));
+        if let Err(e) = std::fs::write(&ini, conf::gtk3_ini(&text, dark)) {
+            eprintln!("den-shell: could not write {}: {e}", ini.display());
+        }
+    });
+}
+
+/// Plays a sound from the freedesktop sound theme, by name.
+fn play(name: &str) {
+    let n = glib::shell_quote(name);
+    let n = n.to_string_lossy();
+    run(&format!("canberra-gtk-play -i {n} || pw-play /usr/share/sounds/freedesktop/stereo/{n}.oga"));
 }
 
 // ---------- compositor link ----------
@@ -272,14 +342,17 @@ fn bar(app: &gtk::Application, cc: &gtk::ApplicationWindow, nc: &gtk::Applicatio
     win.auto_exclusive_zone_enable();
 
     let menu = hbox(4, "");
-    let logo = button(&svg(LOGO, ACCENT, 16), "Systeemmenu", "bar-btn");
+    let logo_art = svg(LOGO, ACCENT, 16);
+    follow_accent(&logo_art, |c| svg(LOGO, c, 16));
+    let logo = button(&logo_art, "Systeemmenu", "bar-btn");
     let (a, h) = (app.clone(), hub.clone());
     logo.connect_clicked(move |_| panels::power_menu(&a, &h));
     menu.append(&logo);
     let app_name = label("Den", "app-name");
     menu.append(&app_name);
-    for m in bar_menus(&win, app, hub) {
-        menu.append(&m);
+    let menus = bar_menus(&win, app, hub);
+    for m in &menus {
+        menu.append(m);
     }
 
     let status = hbox(6, "");
@@ -362,18 +435,115 @@ fn bar(app: &gtk::Application, cc: &gtk::ApplicationWindow, nc: &gtk::Applicatio
         if w.is_visible() { b.add_css_class("on") } else { b.remove_css_class("on") }
     });
     status.append(&clock_btn);
-    tick(move |now| {
-        let day = DAYS[now.day_of_week() as usize - 1];
-        let month = MONTHS[now.month() as usize - 1];
-        clock.set_text(&format!("{day} {} {month}  {:02}:{:02}", now.day_of_month(), now.hour(), now.minute()));
-    });
+    tick(move |now| clock.set_text(&conf::with(|s| conf::clock_text(s.str("bar.clock", "day-date-time"), now))));
 
     let row = gtk::CenterBox::new();
     row.add_css_class("bar");
     row.set_start_widget(Some(&menu));
     row.set_end_widget(Some(&status));
     win.set_child(Some(&row));
-    win.present();
+
+    let (cc, nc) = (cc.clone(), nc.clone());
+    let hider = Hider::new(app, &win, Edge::Top, move || cc.is_visible() || nc.is_visible() || menus.iter().any(|m| m.is_active()));
+    let (w, h) = (win.clone(), hider.clone());
+    conf::watch(move |s| {
+        workspaces.set_visible(s.bool("bar.workspaces", true));
+        let hide = s.bool("bar.autohide", false);
+        if hide != hider.on.get() {
+            // Hidden, it must not push windows down when it shows up.
+            if hide { win.set_exclusive_zone(0) } else { win.auto_exclusive_zone_enable() }
+            hider.set(hide);
+        }
+    });
+    if !h.on.get() {
+        w.present();
+    }
+}
+
+/// Keeps an image in the accent colour, redrawn by `draw`.
+fn follow_accent(img: &gtk::Image, draw: impl Fn(&str) -> gtk::Image + 'static) {
+    let img = img.clone();
+    conf::watch(move |s| img.set_paintable(draw(&conf::accent(s)).paintable().as_ref()));
+}
+
+/// Autohide for a panel along a screen edge: hidden until the pointer touches that edge (a 2 px strip
+/// there), hidden again a moment after it leaves both, unless `busy` (a menu or panel of it is open).
+struct Hider {
+    win: gtk::ApplicationWindow,
+    strip: gtk::ApplicationWindow,
+    on: Cell<bool>,
+    in_win: Cell<bool>,
+    in_strip: Cell<bool>,
+    busy: Box<dyn Fn() -> bool>,
+}
+
+impl Hider {
+    fn new(app: &gtk::Application, win: &gtk::ApplicationWindow, edge: Edge, busy: impl Fn() -> bool + 'static) -> Rc<Hider> {
+        let strip = layer_window(app, "den-edge", Layer::Overlay, &[]);
+        strip.set_keyboard_mode(KeyboardMode::None);
+        let line = hbox(0, "");
+        line.set_size_request(2, 2);
+        strip.set_child(Some(&line));
+        let h = Rc::new(Hider {
+            win: win.clone(),
+            strip,
+            on: Cell::new(false),
+            in_win: Cell::new(false),
+            in_strip: Cell::new(false),
+            busy: Box::new(busy),
+        });
+        h.set_edge(edge);
+        for (w, inside) in [(&h.strip, true), (win, false)] {
+            let motion = gtk::EventControllerMotion::new();
+            let hh = h.clone();
+            motion.connect_enter(move |_, _, _| {
+                hh.flag(inside).set(true);
+                if inside && hh.on.get() {
+                    hh.win.present();
+                    hh.later(1500);
+                }
+            });
+            let hh = h.clone();
+            motion.connect_leave(move |_| {
+                hh.flag(inside).set(false);
+                hh.later(500);
+            });
+            w.add_controller(motion);
+        }
+        h
+    }
+
+    fn flag(&self, strip: bool) -> &Cell<bool> {
+        if strip { &self.in_strip } else { &self.in_win }
+    }
+
+    /// The strip lies along `edge`.
+    fn set_edge(&self, edge: Edge) {
+        for e in [Edge::Top, Edge::Bottom, Edge::Left, Edge::Right] {
+            let across = matches!((edge, e), (Edge::Top | Edge::Bottom, Edge::Left | Edge::Right) | (Edge::Left | Edge::Right, Edge::Top | Edge::Bottom));
+            self.strip.set_anchor(e, e == edge || across);
+        }
+    }
+
+    fn set(&self, on: bool) {
+        self.on.set(on);
+        self.strip.set_visible(on);
+        if on { self.win.set_visible(false) } else { self.win.present() }
+    }
+
+    fn later(self: &Rc<Self>, ms: u64) {
+        let h = self.clone();
+        glib::timeout_add_local_once(std::time::Duration::from_millis(ms), move || {
+            if !h.on.get() || h.in_win.get() || h.in_strip.get() {
+                return;
+            }
+            if (h.busy)() {
+                h.later(1000);
+            } else {
+                h.win.set_visible(false);
+            }
+        });
+    }
 }
 
 /// Shell, Wijzig, Weergave, Venster and Help: Den's own actions, on the focused window where it applies.
@@ -490,13 +660,13 @@ fn dock(app: &gtk::Application, hub: &Rc<Hub>, apps: &Rc<apps::Apps>) {
     // Overlay, so it stays above the app launcher (Top) as in the design.
     // Full width and a fixed height: magnifying and bouncing then never resize the surface, which
     // cost a round trip to Den per pointer move and made the dock judder.
-    let win = layer_window(app, "den-dock", Layer::Overlay, &[Edge::Bottom, Edge::Left, Edge::Right]);
-    win.set_margin(Edge::Bottom, 10);
+    // On the side it is as tall as the screen and as wide as that, its anchors follow dock.position.
+    let win = layer_window(app, "den-dock", Layer::Overlay, &[]);
 
     let row = hbox(4, "dock");
-    row.set_valign(Align::End);
-    row.set_vexpand(true); // fill the tall window so End puts the dock at its bottom
-    row.set_halign(Align::Center);
+    // Fill the window so the alignment (set with the position) puts the dock at its edge.
+    row.set_vexpand(true);
+    row.set_hexpand(true);
     // Tiles grow under the pointer (magnification), with their icon.
     let tiles: Rc<RefCell<Vec<(gtk::Widget, Option<(gtk::Image, i32)>)>>> = Rc::default();
     // Every app tile by app_id, for Den to aim open and minimise animations at.
@@ -548,6 +718,7 @@ fn dock(app: &gtk::Application, hub: &Rc<Hub>, apps: &Rc<apps::Apps>) {
     // Running apps that are not pinned, as on macOS: between the pinned apps and the separator.
     let running = hbox(4, "");
     row.append(&running);
+    let recent = running.clone();
     let (h, t, ic) = (hub.clone(), tiles.clone(), icons.clone());
     let shown: Rc<RefCell<Vec<(String, gtk::Box, gtk::Widget)>>> = Rc::default();
     hub.on_change(move |state| {
@@ -568,7 +739,7 @@ fn dock(app: &gtk::Application, hub: &Rc<Hub>, apps: &Rc<apps::Apps>) {
             let info = desktop_entry(&id);
             let name = info.as_ref().map_or_else(|| den_ipc::app_name(&id), |i| i.name().to_string());
             let img = info.as_ref().and_then(|i| i.icon()).map_or_else(|| gtk::Image::from_icon_name("application-x-executable"), |g| gtk::Image::from_gicon(&g));
-            img.set_pixel_size(50);
+            img.set_pixel_size((50.0 * DOCK_SIZE.get() / 54.0).round() as i32);
             let b = button(&img, &name, "tile");
             b.add_css_class("tile-place");
             b.set_tooltip_text(Some(&name));
@@ -585,7 +756,7 @@ fn dock(app: &gtk::Application, hub: &Rc<Hub>, apps: &Rc<apps::Apps>) {
         }
     });
     let sep = hbox(0, "dock-sep");
-    sep.set_valign(Align::Start);
+    sep.set_halign(Align::Center);
     row.append(&sep);
     for (name, art, size, cmd) in DOCK_PLACES {
         let img = svg(art, WHITE, *size);
@@ -596,16 +767,16 @@ fn dock(app: &gtk::Application, hub: &Rc<Hub>, apps: &Rc<apps::Apps>) {
         b.connect_clicked(move |_| run(cmd));
         row.append(&dock_slot(&b).0);
     }
-    magnify(&row, tiles);
+    magnify(&row, tiles.clone());
 
-    // Room above the dock for magnified tiles and the bounce; clicks there and beside it go to the windows below.
+    // Room beside the dock for magnified tiles and the bounce; clicks there and beside it go to the windows below.
     let column = vbox(0, "");
-    column.set_size_request(-1, DOCK_H);
     column.append(&row);
     win.set_child(Some(&column));
-    let (r, hub) = (row.clone(), hub.clone());
+    let hider = Hider::new(app, &win, Edge::Bottom, || false);
+    let (r, hub, hd) = (row.clone(), hub.clone(), hider.clone());
     win.connect_realize(move |win| {
-        let (w, r, last) = (win.clone(), r.clone(), Cell::new([0; 4]));
+        let (w, r, last, zone, hd) = (win.clone(), r.clone(), Cell::new([0; 4]), Cell::new(-1), hd.clone());
         let (icons, sent, h) = (icons.clone(), RefCell::new(Vec::new()), hub.clone());
         if let Some(clock) = win.frame_clock() {
             clock.connect_after_paint(move |_| {
@@ -614,26 +785,69 @@ fn dock(app: &gtk::Application, hub: &Rc<Hub>, apps: &Rc<apps::Apps>) {
                 if r.state_flags().contains(gtk::StateFlags::PRELIGHT) {
                     return;
                 }
+                // Windows stop beside the dock at rest (magnified tiles may overlap them) with a small gap;
+                // Den adds the margin. Not when it hides: showing up then must not move them.
+                let side = r.orientation() == Orientation::Vertical;
+                let want = if hd.on.get() { 0 } else if side { r.width() + 8 } else { r.height() + 8 };
+                if zone.replace(want) != want {
+                    w.set_exclusive_zone(want);
+                }
+                // Den aims at x from the bottom dock's middle; on the side it gets none and uses its fallback.
                 let mid = w.width() / 2;
-                let now: Vec<(String, i32)> = icons
-                    .borrow()
-                    .iter()
-                    .filter_map(|(id, t)| Some((id.clone(), t.compute_bounds(&w)?.center().x() as i32 - mid)))
-                    .collect();
+                let now: Vec<(String, i32)> = if side {
+                    Vec::new()
+                } else {
+                    icons.borrow().iter().filter_map(|(id, t)| Some((id.clone(), t.compute_bounds(&w)?.center().x() as i32 - mid))).collect()
+                };
                 if *sent.borrow() != now && h.send(DenCommand::DockIcons(now.clone())) {
                     *sent.borrow_mut() = now;
                 }
             });
         }
     });
-    // Windows stop above the dock at rest (magnified tiles may overlap them) with a small gap; Den adds the margin.
-    let (_, rest, _, _) = row.measure(Orientation::Vertical, -1);
-    win.set_exclusive_zone(rest + 8);
-    win.present();
-}
 
-/// The dock window's height: the dock at rest (~80) plus room for 155% tiles and the 20 px bounce.
-const DOCK_H: i32 = 140;
+    let (w, h) = (win.clone(), hider.clone());
+    conf::watch(move |s| {
+        DOCK_SIZE.set(s.num("dock.size", 54.0, 32.0, 80.0));
+        MAGNIFY.set(s.bool("dock.magnify", true));
+        rest(&tiles.borrow());
+        recent.set_visible(s.bool("dock.recent", false));
+        let edge = match s.str("dock.position", "bottom") {
+            "left" => Edge::Left,
+            "right" => Edge::Right,
+            _ => Edge::Bottom,
+        };
+        let side = edge != Edge::Bottom;
+        let o = if side { Orientation::Vertical } else { Orientation::Horizontal };
+        row.set_orientation(o);
+        recent.set_orientation(o);
+        // shortcut: on the side the running dot stays under its tile, not beside it; move it if it looks off.
+        if side { row.add_css_class("side") } else { row.remove_css_class("side") }
+        sep.set_valign(if side { Align::Center } else { Align::Start });
+        row.set_halign(match edge {
+            Edge::Left => Align::Start,
+            Edge::Right => Align::End,
+            _ => Align::Center,
+        });
+        row.set_valign(if side { Align::Center } else { Align::End });
+        // The dock at rest plus room for 155% tiles and the 20 px bounce.
+        let room = (DOCK_SIZE.get() * 1.55) as i32 + 56;
+        if side { column.set_size_request(room, -1) } else { column.set_size_request(-1, room) }
+        for e in [Edge::Top, Edge::Bottom, Edge::Left, Edge::Right] {
+            let along = if side { matches!(e, Edge::Top | Edge::Bottom) } else { matches!(e, Edge::Left | Edge::Right) };
+            win.set_anchor(e, e == edge || along);
+            win.set_margin(e, if e == edge { 10 } else { 0 });
+        }
+        hider.set_edge(edge);
+        let hide = s.bool("dock.autohide", false);
+        if hide != hider.on.get() {
+            hider.set(hide);
+        }
+    });
+    if !h.on.get() {
+        w.present();
+    }
+}
 
 /// Only `area` of `win` takes pointer input. Updated after each paint, only when it changed.
 fn clip_input(win: &gtk::ApplicationWindow, area: &impl IsA<gtk::Widget>, last: &Cell<[i32; 4]>) {
@@ -657,41 +871,57 @@ fn bounce(tile: &gtk::Button, secs: u32) {
 }
 
 /// Dock magnification: up to 155% with a cosine fall-off over 150 px around the pointer.
+/// Along the dock's own axis, from a vertical dock's top or a horizontal one's left: (length, pointer).
+fn along(row: &gtk::Box, x: f64, y: f64) -> (f64, f64) {
+    if row.orientation() == Orientation::Vertical { (row.height() as f64, y) } else { (row.width() as f64, x) }
+}
+
 fn magnify(row: &gtk::Box, tiles: Rc<RefCell<Vec<(gtk::Widget, Option<(gtk::Image, i32)>)>>>) {
-    const BASE: f64 = 54.0;
     let centres: Rc<RefCell<Vec<f64>>> = Rc::default();
     let motion = gtk::EventControllerMotion::new();
     let (t, c, r) = (tiles.clone(), centres.clone(), row.clone());
     // Centres are measured at rest, relative to the dock's middle: the dock grows evenly both ways.
     motion.connect_enter(move |_, _, _| {
-        let mid = r.width() as f64 / 2.0;
-        *c.borrow_mut() = t.borrow().iter().filter_map(|(w, _)| w.compute_bounds(&r)).map(|b| (b.x() + b.width() / 2.0) as f64 - mid).collect();
+        let (len, _) = along(&r, 0.0, 0.0);
+        let vertical = r.orientation() == Orientation::Vertical;
+        *c.borrow_mut() = t
+            .borrow()
+            .iter()
+            .filter_map(|(w, _)| w.compute_bounds(&r))
+            .map(|b| if vertical { b.y() + b.height() / 2.0 } else { b.x() + b.width() / 2.0 } as f64 - len / 2.0)
+            .collect();
     });
     let (t, c, r) = (tiles.clone(), centres.clone(), row.clone());
-    motion.connect_motion(move |_, x, _| {
-        if REDUCE.get() {
+    motion.connect_motion(move |_, x, y| {
+        if REDUCE.get() || !MAGNIFY.get() {
             return;
         }
-        let hx = x - r.width() as f64 / 2.0;
+        let (len, p) = along(&r, x, y);
+        let hx = p - len / 2.0;
+        let base = DOCK_SIZE.get();
         for ((tile, img), centre) in t.borrow().iter().zip(c.borrow().iter()) {
             let near = (1.0 - (hx - centre).abs() / 150.0).max(0.0);
             let s = 1.0 + 0.55 * (0.5 - 0.5 * (std::f64::consts::PI * near).cos());
-            let size = (BASE * s).round() as i32;
+            let size = (base * s).round() as i32;
             tile.set_size_request(size, size);
             if let Some((img, art)) = img {
-                img.set_pixel_size((*art as f64 * s).round() as i32);
+                img.set_pixel_size((*art as f64 * base / 54.0 * s).round() as i32);
             }
         }
     });
-    motion.connect_leave(move |_| {
-        for (tile, img) in tiles.borrow().iter() {
-            tile.set_size_request(-1, -1);
-            if let Some((img, art)) = img {
-                img.set_pixel_size(*art);
-            }
-        }
-    });
+    motion.connect_leave(move |_| rest(&tiles.borrow()));
     row.add_controller(motion);
+}
+
+/// Every tile back to `dock.size`, its art scaled along (art sizes are for the design's 54 px).
+fn rest(tiles: &[(gtk::Widget, Option<(gtk::Image, i32)>)]) {
+    let k = DOCK_SIZE.get() / 54.0;
+    for (tile, img) in tiles {
+        tile.set_size_request(-1, -1);
+        if let Some((img, art)) = img {
+            img.set_pixel_size((*art as f64 * k).round() as i32);
+        }
+    }
 }
 
 /// The laptop's own battery, if there is one (a mouse's battery reports scope "Device").
@@ -749,7 +979,8 @@ fn battery(dir: std::path::PathBuf) -> gtk::Image {
 
 fn battery_svg(pct: u32, charging: bool) -> String {
     let pct = pct.min(100);
-    let fill = if charging { ACCENT } else if pct <= 20 { "#e8604f" } else { FG };
+    let accent = conf::with(conf::accent);
+    let fill = if charging { accent.as_str() } else if pct <= 20 { "#e8604f" } else { FG };
     let w = (15.0 * pct as f64 / 100.0).max(1.5);
     let bolt = if charging { r##"<path d="M12.6 6.5l-3 5.2h2.4l-1 4.8 3.5-6h-2.6z" fill="#0d211d" stroke="#0d211d" stroke-width="0.6" stroke-linejoin="round"/>"## } else { "" };
     format!(
@@ -821,7 +1052,7 @@ fn calendar_tile() -> gtk::Box {
 
 // ---------- control center ----------
 
-fn control_center(app: &gtk::Application, hub: &Rc<Hub>, notes: &Rc<notify::Notes>) -> gtk::ApplicationWindow {
+fn control_center(app: &gtk::Application, hub: &Rc<Hub>) -> gtk::ApplicationWindow {
     let win = layer_window(app, "den-control-center", Layer::Overlay, &[Edge::Top, Edge::Right]);
     win.set_margin(Edge::Top, 8);
     win.set_margin(Edge::Right, 12);
@@ -854,13 +1085,17 @@ fn control_center(app: &gtk::Application, hub: &Rc<Hub>, notes: &Rc<notify::Note
     dnd.append(&circle(&icon("M20 14.5A8 8 0 1 1 9.5 4a6.5 6.5 0 0 0 10.5 10.5z", FG, 15)));
     dnd.append(&label("Niet storen", "title"));
     let dnd = button(&dnd, "Niet storen", "card-btn");
-    let n = notes.clone();
-    dnd.connect_clicked(move |b| {
+    // Kept in settings.conf, so it lasts and den-settings shows it.
+    dnd.connect_clicked(|b| {
         flip_class(b, "on");
-        n.dnd.set(b.has_css_class("on"));
+        conf::save("dnd", b.has_css_class("on"));
     });
+    let b = dnd.clone();
+    conf::watch(move |s| if s.bool("dnd", false) { b.add_css_class("on") } else { b.remove_css_class("on") });
     quick.attach(&dnd, 0, 0, 2, 1);
-    let night = tile_button("Nachtlicht", &icon(SUN, ACCENT, 18));
+    let sun = icon(SUN, ACCENT, 18);
+    follow_accent(&sun, |c| icon(SUN, c, 18));
+    let night = tile_button("Nachtlicht", &sun);
     night.connect_clicked(|b| flip_class(b, "on"));
     quick.attach(&night, 0, 1, 1, 1);
     let shot = tile_button("Schermfoto", &icon("M4 8V5h3M17 5h3v3M20 16v3h-3M7 19H4v-3M9 12a3 3 0 1 0 6 0a3 3 0 1 0-6 0", FG, 18));
@@ -1063,11 +1298,17 @@ fn parse_wpctl(s: &str) -> Option<f64> {
 mod tests {
     use super::*;
 
-
+    #[test]
+    fn battery_fill_and_colour() {
+        assert!(battery_svg(100, false).contains(r#"width="15.0""#));
+        assert!(battery_svg(0, false).contains(r#"width="1.5""#), "never fully empty");
+        assert!(battery_svg(15, false).contains("#e8604f"), "red when low");
+        assert!(battery_svg(15, true).contains(conf::with(conf::accent).as_str()) && battery_svg(15, true).contains("<path"), "green with a bolt");
+    }
 
     #[test]
     fn running_apps_without_a_pin_once_each_in_order() {
-        let w = |app: &str| den_ipc::WindowInfo { id: 0, app_id: app.into(), title: String::new(), workspace: 0, focused: false, minimized: false };
+        let w = |app: &str| den_ipc::WindowInfo { id: 0, app_id: app.into(), title: String::new(), workspace: 0, focused: false, minimized: false, maximized: false };
         let state = State { windows: vec![w("kitty"), w("jetbrains-rustrover"), w(""), w("firefox"), w("jetbrains-rustrover")], ..Default::default() };
         assert_eq!(unpinned(&state), ["jetbrains-rustrover", "firefox"], "kitty is pinned, blank ids skipped");
     }

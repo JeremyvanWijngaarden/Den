@@ -12,9 +12,10 @@ use smithay::{
         drm::{
             compositor::{DrmCompositor, FrameFlags},
             exporter::gbm::GbmFramebufferExporter,
-            DrmDevice, DrmDeviceFd, DrmEvent, DrmNode,
+            DrmDevice, DrmDeviceFd, DrmEvent, DrmNode, VrrSupport,
         },
         egl::{EGLContext, EGLDisplay},
+        input::InputEvent,
         libinput::{LibinputInputBackend, LibinputSessionInterface},
         renderer::{gles::GlesRenderer, ImportDma},
         session::{libseat::LibSeatSession, Event as SessionEvent, Session},
@@ -27,8 +28,8 @@ use smithay::{
             timer::{TimeoutAction, Timer},
             EventLoop, LoopHandle,
         },
-        drm::control::{connector, crtc, Device as ControlDevice, ModeTypeFlags},
-        input::Libinput,
+        drm::control::{connector, crtc, Device as ControlDevice, Mode as DrmMode, ModeTypeFlags},
+        input::{ClickMethod, Device as InputDevice, Libinput},
         rustix::fs::OFlags,
         wayland_server::backend::GlobalId,
     },
@@ -55,6 +56,11 @@ struct Screen {
     /// A wake-up at the next expected vblank is set (see `render`).
     waiting: bool,
     last_vblank: Instant,
+    /// Switched off while idle (see `Den::screens_off`).
+    off: bool,
+    /// Night light and VRR as last set, so they are only set again when they change.
+    warm: Option<bool>,
+    vrr: Option<bool>,
 }
 
 struct Gpu {
@@ -78,7 +84,21 @@ pub fn init_udev(event_loop: &mut EventLoop<'static, Den>, state: &mut Den) -> R
 
     let mut libinput = Libinput::new_with_udev(LibinputSessionInterface::from(session.clone()));
     libinput.udev_assign_seat(&seat).map_err(|()| "libinput could not take the seat")?;
-    handle.insert_source(LibinputInputBackend::new(libinput.clone()), |event, _, state| state.process_input_event(event))?;
+    // Kept to configure them again when the settings change.
+    let devices: Rc<RefCell<Vec<InputDevice>>> = Default::default();
+    let devs = devices.clone();
+    handle.insert_source(LibinputInputBackend::new(libinput.clone()), move |event, _, state| {
+        match &event {
+            InputEvent::DeviceAdded { device } => {
+                let mut device = device.clone();
+                configure_input(&mut device, &state.settings);
+                devs.borrow_mut().push(device);
+            }
+            InputEvent::DeviceRemoved { device } => devs.borrow_mut().retain(|d| d != device),
+            _ => {}
+        }
+        state.process_input_event(event)
+    })?;
 
     // shortcut: one GPU (screens on a second GPU stay dark); add per-GPU state for hybrid/multi-GPU setups.
     let path = match udev::primary_gpu(&seat)? {
@@ -165,6 +185,10 @@ pub fn init_udev(event_loop: &mut EventLoop<'static, Den>, state: &mut Den) -> R
                 }
                 gpu.active = true;
             }
+            // Another session may have changed the gamma meanwhile.
+            for screen in g.borrow_mut().screens.values_mut() {
+                screen.warm = None;
+            }
             // Screens may have changed while we were away; scan renders the new ones.
             scan(&g, state, &h);
             let crtcs: Vec<_> = g.borrow().screens.keys().copied().collect();
@@ -186,7 +210,140 @@ pub fn init_udev(event_loop: &mut EventLoop<'static, Den>, state: &mut Den) -> R
     })?;
     state.wake = Some(ping);
 
+    // ReloadSettings: screen modes, VRR, night light and input devices.
+    let (ping, reload) = make_ping()?;
+    let g = gpu.clone();
+    handle.insert_source(reload, move |_, _, state| {
+        for device in devices.borrow_mut().iter_mut() {
+            configure_input(device, &state.settings);
+        }
+        apply_settings(&g, state);
+    })?;
+    state.reload = Some(ping);
+    // The night light turns on and off by the clock.
+    let g = gpu.clone();
+    handle.insert_source(Timer::from_duration(Duration::from_secs(60)), move |_, _, state| {
+        apply_settings(&g, state);
+        TimeoutAction::ToDuration(Duration::from_secs(60))
+    })?;
+
     Ok(())
+}
+
+/// libinput options from `pointer.*` and `touchpad.*`, for whichever the device supports.
+fn configure_input(device: &mut InputDevice, s: &den_ipc::settings::Settings) {
+    if device.config_accel_is_available() {
+        let _ = device.config_accel_set_speed(s.num("pointer.speed", 0.0, -1.0, 1.0));
+    }
+    if device.config_scroll_has_natural_scroll() {
+        let _ = device.config_scroll_set_natural_scroll_enabled(s.bool("pointer.natural_scroll", true));
+    }
+    if device.config_tap_finger_count() > 0 {
+        let _ = device.config_tap_set_enabled(s.bool("touchpad.tap", true));
+    }
+    let method = if s.str("touchpad.right_click", "two-finger") == "corner" { ClickMethod::ButtonAreas } else { ClickMethod::Clickfinger };
+    if device.config_click_methods().contains(&method) {
+        let _ = device.config_click_set_method(method);
+    }
+}
+
+/// Refresh in mHz from the mode's timings (vrefresh() rounds 59.94 Hz to 60).
+fn mhz(mode: &DrmMode) -> i32 {
+    let (_, _, htotal) = mode.hsync();
+    let (_, _, vtotal) = mode.vsync();
+    (mode.clock() as u64 * 1_000_000 / (htotal as u64 * vtotal as u64).max(1)) as i32
+}
+
+fn triple(mode: &DrmMode) -> [i32; 3] {
+    let (w, h) = mode.size();
+    [w as i32, h as i32, mhz(mode)]
+}
+
+/// Every mode the connector offers, deduped, highest first.
+fn mode_list(info: &connector::Info) -> Vec<[i32; 3]> {
+    let mut modes: Vec<[i32; 3]> = info.modes().iter().map(triple).collect();
+    modes.sort_by(|a, b| b.cmp(a));
+    modes.dedup();
+    modes
+}
+
+/// `display.<connector>.mode` if the connector offers it, else its preferred mode.
+fn chosen_mode(info: &connector::Info, name: &str, settings: &den_ipc::settings::Settings) -> Option<DrmMode> {
+    let wanted = settings.get(&format!("display.{name}.mode")).and_then(|w| crate::display::pick_mode(w, &mode_list(info)));
+    let modes = info.modes();
+    wanted
+        .and_then(|w| modes.iter().find(|m| triple(m) == w))
+        .or_else(|| modes.iter().find(|m| m.mode_type().contains(ModeTypeFlags::PREFERRED)))
+        .or(modes.first())
+        .copied()
+}
+
+fn output_mode(mode: &DrmMode) -> OutputMode {
+    let (w, h) = mode.size();
+    OutputMode { size: (w as i32, h as i32).into(), refresh: mhz(mode) }
+}
+
+/// Warm channel factors for the night light (about 3400 K).
+const WARM: [f64; 3] = [1.0, 0.8, 0.6];
+
+/// Applies screen settings that changed: mode, VRR, night light.
+fn apply_settings(gpu: &Shared, state: &mut Den) {
+    let warm = state.settings.bool("display.nightlight", false) && crate::settings::local_hour().is_some_and(crate::settings::is_night);
+    let vrr = state.settings.bool("display.vrr", false);
+    let mut moved = false;
+    {
+        let mut guard = gpu.borrow_mut();
+        if !guard.active {
+            return; // ActivateSession applies them
+        }
+        let Gpu { drm, screens, .. } = &mut *guard;
+        for (crtc, screen) in screens.iter_mut() {
+            let name = screen.output.name();
+            let mode = drm.get_connector(screen.connector, false).ok().and_then(|info| chosen_mode(&info, &name, &state.settings));
+            if let Some(mode) = mode.filter(|m| *m != screen.compositor.pending_mode()) {
+                match screen.compositor.use_mode(mode) {
+                    Ok(()) => {
+                        screen.output.change_current_state(Some(output_mode(&mode)), None, None, None);
+                        tracing::info!("screen {name} now {:?}", triple(&mode));
+                        moved = true;
+                    }
+                    Err(e) => tracing::warn!("screen {name} keeps its mode: {e}"),
+                }
+            }
+            if screen.vrr != Some(vrr) {
+                screen.vrr = Some(vrr);
+                match screen.compositor.vrr_supported(screen.connector) {
+                    Ok(VrrSupport::NotSupported) | Err(_) => {}
+                    Ok(_) => {
+                        if let Err(e) = screen.compositor.use_vrr(vrr) {
+                            tracing::warn!("screen {name}: VRR not set: {e}");
+                        }
+                    }
+                }
+            }
+            if screen.warm != Some(warm) {
+                screen.warm = Some(warm);
+                set_gamma(drm, *crtc, if warm { WARM } else { [1.0; 3] });
+            }
+        }
+    }
+    if moved {
+        state.arrange_outputs();
+    }
+    state.dirty = true;
+}
+
+// shortcut: the legacy gamma ioctl (the kernel turns it into GAMMA_LUT on atomic drivers); set the GAMMA_LUT blob
+// in smithay's atomic commits if a driver ignores it.
+fn set_gamma(drm: &DrmDevice, crtc: crtc::Handle, [r, g, b]: [f64; 3]) {
+    let Ok(n) = drm.get_crtc(crtc).map(|c| c.gamma_length() as usize) else { return };
+    if n < 2 {
+        return;
+    }
+    let ramp = |f: f64| (0..n).map(|i| (i as f64 / (n - 1) as f64 * 65535.0 * f) as u16).collect::<Vec<_>>();
+    if let Err(e) = drm.set_gamma(crtc, &ramp(r), &ramp(g), &ramp(b)) {
+        tracing::warn!("night light: gamma not set: {e}");
+    }
 }
 
 /// Brings the screens in line with what is connected: lights up new ones, drops unplugged ones,
@@ -234,6 +391,9 @@ fn scan(gpu: &Shared, state: &mut Den, handle: &LoopHandle<'static, Den>) {
         added
     };
     state.arrange_outputs();
+    if !added.is_empty() {
+        apply_settings(gpu, state);
+    }
     for crtc in added {
         render(gpu, crtc, state, handle, true);
     }
@@ -250,13 +410,8 @@ fn light_up(
     info: &connector::Info,
     state: &mut Den,
 ) -> Result<crtc::Handle, Box<dyn std::error::Error>> {
-    let mode = info
-        .modes()
-        .iter()
-        .find(|m| m.mode_type().contains(ModeTypeFlags::PREFERRED))
-        .or(info.modes().first())
-        .copied()
-        .ok_or("no modes")?;
+    let name = format!("{}-{}", info.interface().as_str(), info.interface_id());
+    let mode = chosen_mode(info, &name, &state.settings).ok_or("no modes")?;
     let crtc = info
         .encoders()
         .iter()
@@ -269,10 +424,11 @@ fn light_up(
     let (w, h) = mode.size();
     let physical = info.size().map(|(w, h)| (w as i32, h as i32).into()).unwrap_or_default();
     let output = Output::new(
-        format!("{}-{}", info.interface().as_str(), info.interface_id()),
+        name,
         PhysicalProperties { size: physical, subpixel: Subpixel::Unknown, make: "Den".into(), model: "DRM".into() },
     );
-    let output_mode = OutputMode { size: (w as i32, h as i32).into(), refresh: mode.vrefresh() as i32 * 1000 };
+    let output_mode = output_mode(&mode);
+    output.user_data().insert_if_missing(|| crate::display::Modes(mode_list(info)));
     let global = output.create_global::<Den>(&state.display_handle);
     // shortcut: scale 1 everywhere (Den's own UI assumes it); add fractional scaling for HiDPI screens.
     output.change_current_state(Some(output_mode), Some(Transform::Normal), None, None);
@@ -304,7 +460,7 @@ fn light_up(
             return Err(e.into());
         }
     };
-    g.screens.insert(crtc, Screen { connector: info.handle(), compositor, output, global, queued: false, waiting: false, last_vblank: Instant::now() });
+    g.screens.insert(crtc, Screen { connector: info.handle(), compositor, output, global, queued: false, waiting: false, last_vblank: Instant::now(), off: false, warm: None, vrr: None });
     Ok(crtc)
 }
 
@@ -322,6 +478,20 @@ fn render(gpu: &Shared, crtc: crtc::Handle, state: &mut Den, handle: &LoopHandle
     if state.shot.as_ref().is_some_and(|s| s.output == screen.output) {
         let shot = state.shot.take().expect("checked");
         crate::shot::take(state, renderer, ui, shot);
+    }
+    // Idle: off until the next input; a frame waiting for its vblank would never get one.
+    if state.screens_off {
+        if !screen.off {
+            screen.off = true;
+            screen.queued = false;
+            if let Err(e) = screen.compositor.clear() {
+                tracing::warn!("screen {} stays on: {e}", screen.output.name());
+            }
+        }
+        return;
+    }
+    if std::mem::take(&mut screen.off) {
+        screen.compositor.reset_buffers(); // draw the whole screen again
     }
     if screen.queued {
         return;

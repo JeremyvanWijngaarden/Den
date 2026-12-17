@@ -5,15 +5,39 @@
 unset DISPLAY WAYLAND_DISPLAY  # never nest: drive the screen ourselves
 export XDG_CURRENT_DESKTOP=Den XDG_SESSION_DESKTOP=den XDG_SESSION_TYPE=wayland
 
-# Den is dark (Pine) and says so itself, also on systems without KDE to sync it:
-# GTK 4 and the portal (Chrome, Electron, libadwaita) read gsettings, GTK 3 its settings.ini.
-gsettings set org.gnome.desktop.interface color-scheme prefer-dark 2>/dev/null
+# Den's settings (den-ipc/src/settings.rs): `setting <key regex> <default>` prints the value.
+conf="${XDG_CONFIG_HOME:-$HOME/.config}/den/settings.conf"
+setting() {
+    v=$(sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*\([^#[:space:]]*\).*/\1/p" "$conf" 2>/dev/null | tail -n 1)
+    echo "${v:-$2}"
+}
+
+# Apps get Den's light or dark (appearance.theme; auto is light 07:00-19:00), also on systems
+# without KDE to sync it: GTK 4 and the portal (Chrome, Electron, libadwaita) read gsettings, GTK 3
+# its settings.ini. The shell keeps both up to date while Den runs.
+dark=true
+case $(setting 'appearance\.theme' dark) in
+    light) dark=false ;;
+    auto) h=$(date +%H); h=${h#0}; [ "$h" -ge 7 ] && [ "$h" -lt 19 ] && dark=false ;;
+esac
+[ $dark = true ] && scheme=prefer-dark || scheme=default
+gsettings set org.gnome.desktop.interface color-scheme $scheme 2>/dev/null
 ini="${XDG_CONFIG_HOME:-$HOME/.config}/gtk-3.0/settings.ini"
-if ! grep -q '^gtk-application-prefer-dark-theme' "$ini" 2>/dev/null; then  # a choice already made stays
-    mkdir -p "${ini%/*}"
+mkdir -p "${ini%/*}"
+if grep -q '^gtk-application-prefer-dark-theme' "$ini" 2>/dev/null; then
+    sed -i "s/^gtk-application-prefer-dark-theme.*/gtk-application-prefer-dark-theme=$dark/" "$ini"
+else
     grep -q '^\[Settings\]' "$ini" 2>/dev/null || echo '[Settings]' >>"$ini"
-    sed -i '/^\[Settings\]/a gtk-application-prefer-dark-theme=true' "$ini"
+    sed -i "/^\[Settings\]/a gtk-application-prefer-dark-theme=$dark" "$ini"
 fi
+# The login sound (sound.startup), from the sound theme; PipeWire runs as a user service already.
+if [ "$(setting 'sound\.startup' false)" = true ]; then
+    for f in "$HOME"/.local/share/sounds/*/stereo/desktop-login.oga /usr/share/sounds/*/stereo/desktop-login.oga \
+        /usr/share/sounds/freedesktop/stereo/service-login.oga; do
+        [ -e "$f" ] && { (sleep 2; pw-play "$f") >/dev/null 2>&1 & break; }
+    done
+fi
+# shortcut: welcome.startup is not read; Den has no welcome app yet. Start it here once it exists.
 # Qt apps: KDE's theme (Breeze Dark) when installed, else the portal's light or dark (Qt 6.5+).
 QT_QPA_PLATFORMTHEME=xdgdesktopportal
 for dir in /usr/lib/qt6 /usr/lib64/qt6 /usr/lib/*-linux-gnu/qt6; do

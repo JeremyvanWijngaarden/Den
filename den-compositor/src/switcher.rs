@@ -9,7 +9,7 @@ use smithay::{
 use crate::{
     render::DenElement,
     state::{window_id, Den},
-    ui::{rgba, Ui, ACCENT, CLEAR, FG},
+    ui::{rgba, Ui, CLEAR, FG},
     windows::toplevel_info,
 };
 
@@ -108,7 +108,7 @@ pub fn elements(state: &Den, renderer: &mut GlesRenderer, ui: &Ui, screen: Recta
         out.push(ui.rect(thumb, rgba(0x0e, 0x13, 0x12, 1.0), CLEAR, 0.0, 7.0));
 
         if *i == s.selected {
-            out.push(ui.rect(card, rgba(255, 255, 255, 0.12), ACCENT, 2.0, 14.0));
+            out.push(ui.rect(card, rgba(255, 255, 255, 0.12), state.accent(), 2.0, 14.0));
         }
     }
     // shortcut: the design blurs what is behind the panel; without blur a near-opaque fill keeps it readable. Add a blur pass when Den gets effects.

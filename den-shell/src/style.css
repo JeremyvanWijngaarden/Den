@@ -249,3 +249,8 @@ window.den .tray-item:hover, window.den .tray-chevron:hover { background-color: 
 window.den .tray-chevron { min-width: 22px; min-height: 26px; padding: 0; border-radius: 6px; background: none; }
 .tray-badge { min-width: 6px; min-height: 6px; margin: 4px 5px 0 0; border-radius: 3px; background-color: #e8604f; box-shadow: 0 0 0 1.5px rgba(8, 18, 16, 0.9); }
 .tray-sep { min-width: 1px; min-height: 14px; margin: 0 4px; background-color: rgba(255, 255, 255, 0.22); }
+
+/* ---- settings-driven ---- */
+.dock.side .dock-sep { min-height: 1px; margin: 5px 0 8px; }
+window.lock .lock-notes { margin-top: 16px; }
+window.den.lock .lock-note { min-width: 340px; background-color: rgba(20, 30, 27, 0.45); border: 1px solid rgba(255, 255, 255, 0.12); }

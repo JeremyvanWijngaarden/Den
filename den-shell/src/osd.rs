@@ -6,7 +6,7 @@ use gtk::glib;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use std::cell::{Cell, RefCell};
 
-use super::{hbox, icon, label, layer_window, output, panel_in, parse_brightnessctl, parse_wpctl, FG, SPEAKER, SUN};
+use super::{conf, hbox, icon, label, layer_window, output, panel_in, parse_brightnessctl, parse_wpctl, play, FG, SPEAKER, SUN};
 
 const MUTED: &str = "M4 9.5h3.5L12 5.5v13l-4.5-4H4zM16 9.5l5 5M21 9.5l-5 5";
 const KEYBOARD: &str = "M3 10h18v10H3zM7 14h.01M11 14h.01M15 14h.01M7 17h10M12 3v3M6.5 4.5l1.5 2M17.5 4.5l-1.5 2";
@@ -41,6 +41,10 @@ pub fn key(app: &gtk::Application, what: &str) {
                 _ => "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle",
             };
             let Some(out) = step(set, VOLUME_GET) else { return };
+            // The click lets you hear the new level; muting stays silent.
+            if what != "volume-mute" && conf::with(|s| s.bool("sound.feedback", true)) {
+                play("audio-volume-change");
+            }
             let level = if out.contains("[MUTED]") { Some(0.0) } else { parse_wpctl(&out) };
             ("Volume", if level == Some(0.0) { MUTED } else { SPEAKER }, level)
         }

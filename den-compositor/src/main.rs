@@ -18,6 +18,7 @@ mod lock;
 mod overview;
 mod render;
 mod shot;
+mod settings;
 mod state;
 mod switcher;
 mod text;

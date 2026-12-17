@@ -1,5 +1,6 @@
 //! Unix-socket IPC: sends the shell window/workspace state, takes its commands. Format: `den_ipc`.
 
+use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::wayland::seat::WaylandFocus;
 use std::{
     io::{ErrorKind, Read, Write},
@@ -15,7 +16,7 @@ use smithay::{
 };
 
 use crate::{
-    state::{window_id, Den, WORKSPACES},
+    state::{window_id, Den},
     windows::toplevel_info,
 };
 
@@ -103,7 +104,14 @@ fn snapshot(state: &Den) -> State {
     let info = |w: &Window, workspace: usize, minimized: bool| {
         let (app_id, title) = toplevel_info(w)?;
         let focused = focused.is_some() && focused == w.wl_surface().map(|s| s.into_owned());
-        Some(WindowInfo { id: window_id(w), app_id, title, workspace, focused, minimized })
+        let maximized = match w.toplevel() {
+            Some(t) => {
+                let states = t.current_state().states;
+                states.contains(xdg_toplevel::State::Maximized) || states.contains(xdg_toplevel::State::Fullscreen)
+            }
+            None => w.x11_surface().is_some_and(|x| x.is_maximized() || x.is_fullscreen()),
+        };
+        Some(WindowInfo { id: window_id(w), app_id, title, workspace, focused, minimized, maximized })
     };
     let mut windows: Vec<WindowInfo> = state
         .space
@@ -125,8 +133,9 @@ fn snapshot(state: &Den) -> State {
                 height: mode.size.h,
                 refresh: mode.refresh,
                 scale: o.current_scale().fractional_scale(),
+                modes: o.user_data().get::<crate::display::Modes>().map(|m| m.0.clone()).unwrap_or_default(),
             }
         })
         .collect();
-    State { workspaces: WORKSPACES, active: state.workspace, windows, screens, reduce_motion: state.reduce_motion }
+    State { workspaces: state.workspaces(), active: state.workspace, windows, screens, reduce_motion: state.reduce_motion }
 }

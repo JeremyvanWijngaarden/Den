@@ -81,6 +81,9 @@ impl Timer {
 
     /// 0..=1, after `ms` milliseconds of the run (for parts that finish early, like a fade).
     pub fn within(&self, ms: f64) -> f64 {
+        if self.ms <= 0.0 {
+            return 1.0; // animations off: done at once
+        }
         (self.start.elapsed().as_secs_f64() * 1000.0 / ms).clamp(0.0, 1.0)
     }
 
@@ -185,6 +188,8 @@ impl WindowAnim {
 impl Den {
     pub fn animate(&mut self, window: &Window, kind: Kind) {
         let ms = match kind {
+            // tick_anims finishes it before the next frame, doing what it leads up to.
+            _ if !self.animations() => 0.0,
             _ if self.reduce_motion => REDUCE_MS,
             Kind::Open => 340.0,
             Kind::Minimize { .. } => 420.0,
@@ -252,7 +257,7 @@ impl Den {
         if let Some(o) = &launcher {
             self.zoom.output = Some(o.clone());
         }
-        self.zoom.aim(if launcher.is_some() && !self.reduce_motion { LAUNCHER_ZOOM } else { 1.0 });
+        self.zoom.aim(if launcher.is_some() && !self.reduce_motion && self.animations() { LAUNCHER_ZOOM } else { 1.0 });
     }
 }
 

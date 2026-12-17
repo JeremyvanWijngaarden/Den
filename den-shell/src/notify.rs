@@ -8,7 +8,9 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use super::{button, hbox, icon, label, layer_window, panel_in, vbox, FG, MONTHS};
+use den_ipc::settings::Settings;
+
+use super::{button, conf, hbox, icon, label, layer_window, panel_in, play, vbox, FG, MONTHS};
 
 const PATH: &str = "/org/freedesktop/Notifications";
 const IFACE: &str = "org.freedesktop.Notifications";
@@ -35,6 +37,61 @@ const DISMISSED: u32 = 2;
 const CLOSED: u32 = 3;
 /// Older notifications fall off the end.
 const KEEP: usize = 50;
+/// With `dnd.repeat`, a second notification from the same app within this many seconds gets through.
+const REPEAT_SECS: i64 = 180;
+
+/// `notify.app.<app>`: banner with sound, banner, only in the Meldingencentrum, or dropped.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Mode {
+    BannerSound,
+    Banner,
+    List,
+    Off,
+}
+
+fn mode(s: &Settings, app: &str) -> Mode {
+    match s.get(&format!("notify.app.{app}")) {
+        Some("banner") => Mode::Banner,
+        Some("list") => Mode::List,
+        Some("off") => Mode::Off,
+        _ => Mode::BannerSound,
+    }
+}
+
+/// An app's name as it appears in settings keys and in the notify-apps list.
+fn app_key(app: &str) -> String {
+    app.replace(['=', '#', '\n', '\r'], "").trim().to_owned()
+}
+
+/// Niet storen at `minute` of the day: switched on, or within its schedule.
+fn dnd_now(s: &Settings, minute: u32) -> bool {
+    let at = |k: &str, d: u32| conf::parse_hm(s.str(k, "")).unwrap_or(d);
+    s.bool("dnd", false) || (s.bool("dnd.schedule", false) && conf::in_window(at("dnd.from", 22 * 60), at("dnd.to", 7 * 60), minute))
+}
+
+/// The focused window fills the screen (maximised or fullscreen), as Den last reported.
+fn focused_maximized() -> bool {
+    crate::HUB.with_borrow(|h| h.as_ref().is_some_and(|h| h.state.borrow().windows.iter().any(|w| w.focused && w.maximized)))
+}
+
+/// Adds the app to ~/.cache/den/notify-apps (one name per line), so den-settings can list it.
+fn remember(app: &str) {
+    let path = glib::user_cache_dir().join("den/notify-apps");
+    let known = std::fs::read_to_string(&path).unwrap_or_default();
+    if app.is_empty() || known.lines().any(|l| l == app) {
+        return;
+    }
+    let _ = std::fs::create_dir_all(path.parent().expect("has a parent"));
+    if let Err(e) = std::fs::write(&path, format!("{known}{app}\n")) {
+        eprintln!("den-shell: could not write {}: {e}", path.display());
+    }
+}
+
+/// What the lock screen (another process) shows: `app\tsummary\tbody` per line, newest first, in
+/// $XDG_RUNTIME_DIR/den/lock-notes. The text only with `notify.preview = always`.
+pub fn lock_file() -> std::path::PathBuf {
+    glib::user_runtime_dir().join("den/lock-notes")
+}
 
 #[derive(Clone)]
 struct Note {
@@ -51,8 +108,6 @@ struct Note {
 pub struct Notes {
     list: RefCell<Vec<Note>>,
     next: Cell<u32>,
-    /// Niet storen: no banners, but notifications still land in the Meldingencentrum.
-    pub dnd: Cell<bool>,
     conn: RefCell<Option<gio::DBusConnection>>,
     listeners: RefCell<Vec<Box<dyn Fn()>>>,
     banner: gtk::ApplicationWindow,
@@ -70,13 +125,14 @@ impl Notes {
         let notes = Rc::new(Notes {
             list: RefCell::default(),
             next: Cell::new(1),
-            dnd: Cell::new(false),
             conn: RefCell::default(),
             listeners: RefCell::default(),
             banner,
             shown: Cell::new(0),
             center: RefCell::default(),
         });
+        let n = notes.clone();
+        conf::watch(move |_| n.write_lock_file());
         let n = notes.clone();
         gio::bus_own_name(
             gio::BusType::Session,
@@ -142,6 +198,8 @@ impl Notes {
             .or_else(|| hint("image-path").and_then(|v| v.get::<String>()).and_then(|s| path_or_name(&s)))
             .or_else(|| desktop.as_ref().and_then(|d| d.icon()));
         let app = if app.is_empty() { desktop.map_or_else(|| "Melding".into(), |d| d.name().to_string()) } else { app };
+        let key = app_key(&app);
+        remember(&key);
         let id = if replaces != 0 && self.list.borrow().iter().any(|n| n.id == replaces) {
             replaces
         } else {
@@ -149,6 +207,15 @@ impl Notes {
             self.next.set(id.wrapping_add(1).max(1));
             id
         };
+        let now = glib::DateTime::now_local().expect("local time");
+        let (mode, dnd, allowed, repeats, sound) = conf::with(|s| {
+            (mode(s, &key), dnd_now(s, conf::minute_of_day()) || (s.bool("dnd.fullscreen", true) && focused_maximized()), s.bool(&format!("dnd.allow.{key}"), false), s.bool("dnd.repeat", false), s.str("sound.alert", "bell").to_owned())
+        });
+        if mode == Mode::Off {
+            return id;
+        }
+        let repeat = repeats && self.list.borrow().iter().any(|n| n.app == app && now.difference(&n.when).as_seconds() < REPEAT_SECS);
+        let through = critical || !dnd || allowed || repeat;
         let note = Note {
             id,
             app,
@@ -156,7 +223,7 @@ impl Notes {
             summary,
             body,
             has_default: actions.chunks(2).any(|a| a[0] == "default"),
-            when: glib::DateTime::now_local().expect("local time"),
+            when: now,
         };
         {
             let mut list = self.list.borrow_mut();
@@ -165,7 +232,10 @@ impl Notes {
             list.truncate(KEEP);
         }
         let center_open = self.center.borrow().as_ref().is_some_and(|c| c.is_visible());
-        if critical || !(self.dnd.get() || center_open) {
+        if through && mode == Mode::BannerSound {
+            play(&sound);
+        }
+        if through && mode != Mode::List && !center_open {
             let ms = match timeout {
                 _ if critical => None,
                 0 => None,
@@ -244,6 +314,27 @@ impl Notes {
         for f in self.listeners.borrow().iter() {
             f();
         }
+        self.write_lock_file();
+    }
+
+    fn write_lock_file(&self) {
+        let path = lock_file();
+        let (shown, text) = conf::with(|s| (s.bool("lock.notifications", true) && s.bool("notify.lock", true), s.str("notify.preview", "unlocked") == "always"));
+        if !shown {
+            let _ = std::fs::remove_file(&path);
+            return;
+        }
+        let flat = |t: &str| t.replace(['\t', '\n', '\r'], " ");
+        let lines: String = self
+            .list
+            .borrow()
+            .iter()
+            .map(|n| format!("{}\t{}\t{}\n", flat(&n.app), flat(&n.summary), if text { flat(&n.body) } else { String::new() }))
+            .collect();
+        let _ = std::fs::create_dir_all(path.parent().expect("has a parent"));
+        if let Err(e) = std::fs::write(&path, lines) {
+            eprintln!("den-shell: could not write {}: {e}", path.display());
+        }
     }
 
     /// One notification as in the design; `more` others from the same app stack behind it.
@@ -274,10 +365,12 @@ impl Notes {
         close.connect_clicked(move |_| n.close(id, DISMISSED));
         head.append(&close);
         text.append(&head);
-        let line = match (note.summary.is_empty(), note.body.is_empty()) {
-            (false, false) => format!("{} \u{2014} {}", note.summary, note.body),
+        let body = if conf::with(|s| s.str("notify.preview", "unlocked") == "never") { "" } else { &note.body };
+        let line = match (note.summary.is_empty(), body.is_empty()) {
+            (false, false) => format!("{} \u{2014} {body}", note.summary),
             (false, true) => note.summary.clone(),
-            _ => note.body.clone(),
+            (true, false) => body.to_owned(),
+            (true, true) => "Nieuwe melding".to_owned(),
         };
         let body = label(&line, "note-body");
         body.set_wrap(true);
@@ -417,6 +510,21 @@ pub fn center(app: &gtk::Application, notes: &Rc<Notes>) -> gtk::ApplicationWind
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn modes_and_schedule() {
+        let s = Settings::parse("notify.app.Mail = list\nnotify.app.Spel = off\nnotify.app.Chat = banner\nnotify.app.X = loud\ndnd.schedule = true\ndnd.from = 23:30");
+        assert_eq!(mode(&s, "Mail"), Mode::List);
+        assert_eq!(mode(&s, "Spel"), Mode::Off);
+        assert_eq!(mode(&s, "Chat"), Mode::Banner);
+        assert_eq!(mode(&s, "X"), Mode::BannerSound);
+        assert_eq!(mode(&s, "Nieuw"), Mode::BannerSound);
+        assert!(dnd_now(&s, 23 * 60 + 45));
+        assert!(dnd_now(&s, 60));
+        assert!(!dnd_now(&s, 23 * 60));
+        assert!(!dnd_now(&Settings::default(), 60));
+        assert_eq!(app_key(" Mail=#x\n"), "Mailx");
+    }
 
     #[test]
     fn ago_reads_like_the_design() {

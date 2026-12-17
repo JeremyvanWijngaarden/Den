@@ -9,7 +9,7 @@ use smithay::{
 
 use crate::{
     deco::{self, TITLE_H},
-    state::{window_id, Den, WORKSPACES},
+    state::{window_id, Den},
 };
 
 const MIN_SIZE: (i32, i32) = (240, 120);
@@ -114,7 +114,7 @@ impl Den {
     }
 
     pub fn switch_workspace(&mut self, n: usize) {
-        if n == self.workspace || n >= WORKSPACES {
+        if n == self.workspace || n >= self.workspaces() {
             return;
         }
         let outgoing: Vec<(Window, Point<i32, Logical>)> =
@@ -125,7 +125,7 @@ impl Den {
         self.anims.clear(); // a half-minimised window just stays on its workspace
         let dir = if n > self.workspace { 1.0 } else { -1.0 };
         let width = self.space.output_geometry(&self.output()).map_or(0.0, |g| g.size.w as f64);
-        if !self.reduce_motion {
+        if !self.reduce_motion && self.animations() {
             self.slide = Some(crate::anim::Slide { timer: crate::anim::Timer::new(280.0), dir, width, outgoing });
         }
         self.workspace = n;
@@ -139,7 +139,7 @@ impl Den {
     }
 
     pub fn move_to_workspace(&mut self, window: &Window, n: usize) {
-        if n != self.workspace && n < WORKSPACES {
+        if n != self.workspace && n < self.workspaces() {
             self.hide(window, n, false);
             self.focus_top();
         }
@@ -176,7 +176,12 @@ impl Den {
         let time = self.start_time.elapsed().as_millis() as u32;
         // evdev codes; xkb counts from 8.
         use smithay::backend::input::KeyState;
-        for (code, state) in [(CTRL, KeyState::Pressed), (code, KeyState::Pressed), (code, KeyState::Released), (CTRL, KeyState::Released)] {
+        // A held Super (keyboard.style = mac) is let go around it, so the app sees Ctrl+key and not Super+Ctrl+key.
+        let supers: Vec<u32> = keyboard.pressed_keys().into_iter().map(|k| k.raw() - 8).filter(|k| matches!(k, 125 | 126)).collect();
+        let keys = supers.iter().map(|k| (*k, KeyState::Released))
+            .chain([(CTRL, KeyState::Pressed), (code, KeyState::Pressed), (code, KeyState::Released), (CTRL, KeyState::Released)])
+            .chain(supers.iter().map(|k| (*k, KeyState::Pressed)));
+        for (code, state) in keys.collect::<Vec<_>>() {
             let serial = smithay::utils::SERIAL_COUNTER.next_serial();
             keyboard.input::<(), _>(self, (code + 8).into(), state, serial, time, |_, _, _| smithay::input::keyboard::FilterResult::Forward);
         }

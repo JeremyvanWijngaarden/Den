@@ -33,7 +33,11 @@ pub const fn rgba(r: u8, g: u8, b: u8, a: f32) -> [f32; 4] {
 
 pub const CLEAR: [f32; 4] = [0.0; 4];
 
-/// Signed-distance rounded rectangle with an inner border, anti-aliased.
+/// fill, border, border width, radius, blur, scale, alpha: what a `rect_in` box looks like.
+type RectKey = ([f32; 4], [f32; 4], f32, f32, f32, f64, f32);
+pub type Cached = Option<(RectKey, PixelShaderElement)>;
+
+/// Signed-distance rounded rectangle with an inner border, anti-aliased; `blur` > 1 softens the edge into a shadow.
 const SHADER: &str = r#"
 precision mediump float;
 #if defined(DEBUG_FLAGS)
@@ -46,6 +50,7 @@ uniform vec4 fill;
 uniform vec4 border;
 uniform float radius;
 uniform float border_width;
+uniform float blur;
 
 float rounded_box(vec2 p, vec2 half_size, float r) {
     vec2 q = abs(p) - half_size + r;
@@ -55,7 +60,7 @@ float rounded_box(vec2 p, vec2 half_size, float r) {
 void main() {
     vec2 p = v_coords * size - size * 0.5;
     float d = rounded_box(p, size * 0.5, min(radius, min(size.x, size.y) * 0.5));
-    float outer = clamp(0.5 - d, 0.0, 1.0);
+    float outer = clamp((0.5 - d) / blur, 0.0, 1.0);
     float inner = clamp(0.5 - d - border_width, 0.0, 1.0);
     vec4 color = mix(border, fill, inner) * outer;
 #if defined(DEBUG_FLAGS)
@@ -82,6 +87,7 @@ impl Ui {
             UniformName::new("border", UniformType::_4f),
             UniformName::new("radius", UniformType::_1f),
             UniformName::new("border_width", UniformType::_1f),
+            UniformName::new("blur", UniformType::_1f),
         ];
         let shader = renderer.compile_custom_pixel_shader(SHADER, &uniforms).expect("rounded-box shader compiles");
         Self { shader, scale: 1.0, alpha: 1.0 }
@@ -99,24 +105,41 @@ impl Ui {
 
     /// A rounded box. `border` is drawn inside the area, `border_w` wide.
     pub fn rect(&self, area: Rectangle<i32, Logical>, fill: [f32; 4], border: [f32; 4], border_w: f32, radius: f32) -> DenElement {
+        let uniforms = self.uniforms(&(fill, border, border_w, radius, 0.0, self.scale, self.alpha));
+        DenElement::Shader(PixelShaderElement::new(self.shader.clone(), area, None, 1.0, uniforms, Kind::Unspecified))
+    }
+
+    /// A rounded box with a soft edge `blur` wide (0: crisp), kept in `slot` across frames so damage tracking
+    /// sees one element that changes only when its look does (`rect` makes a new one each frame).
+    #[allow(clippy::too_many_arguments)]
+    pub fn rect_in(&self, slot: &mut Cached, area: Rectangle<i32, Logical>, fill: [f32; 4], border: [f32; 4], border_w: f32, radius: f32, blur: f32) -> DenElement {
+        let key = (fill, border, border_w, radius, blur, self.scale, self.alpha);
+        match slot {
+            Some((k, e)) => {
+                e.resize(area, None);
+                if *k != key {
+                    e.update_uniforms(self.uniforms(&key));
+                    *k = key;
+                }
+            }
+            None => *slot = Some((key, PixelShaderElement::new(self.shader.clone(), area, None, 1.0, self.uniforms(&key), Kind::Unspecified))),
+        }
+        DenElement::Shader(slot.as_ref().expect("filled above").1.clone())
+    }
+
+    fn uniforms(&self, &(fill, border, border_w, radius, blur, scale, alpha): &RectKey) -> Vec<Uniform<'static>> {
         let premul = |[r, g, b, a]: [f32; 4]| {
-            let a = a * self.alpha;
+            let a = a * alpha;
             UniformValue::_4f(r * a, g * a, b * a, a)
         };
-        DenElement::Shader(PixelShaderElement::new(
-            self.shader.clone(),
-            area,
-            None,
-            1.0,
-            vec![
-                Uniform::new("fill", premul(fill)),
-                Uniform::new("border", premul(border)),
-                // The shader works in physical pixels.
-                Uniform::new("radius", UniformValue::_1f(radius * self.scale as f32)),
-                Uniform::new("border_width", UniformValue::_1f(border_w * self.scale as f32)),
-            ],
-            Kind::Unspecified,
-        ))
+        let px = |v: f32| UniformValue::_1f(v * scale as f32); // the shader works in physical pixels
+        vec![
+            Uniform::new("fill", premul(fill)),
+            Uniform::new("border", premul(border)),
+            Uniform::new("radius", px(radius)),
+            Uniform::new("border_width", px(border_w)),
+            Uniform::new("blur", UniformValue::_1f((blur * scale as f32).max(1.0))),
+        ]
     }
 
     /// A line of text, rasterised at this screen's pixel size and cached by content.

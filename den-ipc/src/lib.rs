@@ -5,6 +5,8 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod settings;
+
 /// Environment variable the compositor sets for the programs it starts.
 pub const SOCKET_ENV: &str = "DEN_SOCKET";
 
@@ -31,6 +33,9 @@ pub struct ScreenInfo {
     pub scale: f64,
     /// The laptop's own panel.
     pub builtin: bool,
+    /// Every mode the connector offers as (width, height, refresh mHz), deduped, highest first; empty when nested.
+    #[serde(default)]
+    pub modes: Vec<[i32; 3]>,
 }
 
 /// Scales den-settings offers, as in the design.
@@ -45,6 +50,9 @@ pub struct WindowInfo {
     pub focused: bool,
     #[serde(default)]
     pub minimized: bool,
+    /// Maximised or fullscreen.
+    #[serde(default)]
+    pub maximized: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -76,6 +84,8 @@ pub enum Command {
     /// Where each app's dock icon is: app_id and its x from the dock's centre (logical pixels), so a
     /// window opens from and minimises into its own icon.
     DockIcons(Vec<(String, i32)>),
+    /// Read `settings.conf` (and `keyboard.conf`) again and apply what changed; den-settings sends this after saving.
+    ReloadSettings,
 }
 
 /// Friendly names for apps Den knows by their Wayland app_id; shown in the bar, overview and Alt+Tab.

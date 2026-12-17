@@ -2,8 +2,9 @@
 
 use smithay::{
     backend::input::{
-        AbsolutePositionEvent, Axis, PointerMotionEvent, AxisSource, ButtonState, Event, InputBackend, InputEvent, KeyState,
-        KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent,
+        AbsolutePositionEvent, Axis, PointerMotionEvent, AxisSource, ButtonState, Event, GestureBeginEvent, GestureEndEvent,
+        GesturePinchUpdateEvent, GestureSwipeUpdateEvent, InputBackend, InputEvent, KeyState, KeyboardKeyEvent, PointerAxisEvent,
+        PointerButtonEvent,
     },
     desktop::Window,
     input::{
@@ -49,6 +50,8 @@ enum Action {
     Lock,
     Vt(i32),
     Screenshot,
+    /// keyboard.style = mac: Super+key acts as Ctrl+key.
+    Ctrl(char),
 }
 
 fn osd_command(sym: u32) -> Option<&'static str> {
@@ -67,6 +70,7 @@ fn osd_command(sym: u32) -> Option<&'static str> {
 impl Den {
     pub fn process_input_event<I: InputBackend>(&mut self, event: InputEvent<I>) {
         self.dirty = true;
+        self.input_seen();
         match event {
             InputEvent::Keyboard { event } => {
                 let serial = SERIAL_COUNTER.next_serial();
@@ -121,8 +125,21 @@ impl Den {
                     if !(pressed && mods.logo) {
                         return FilterResult::Forward;
                     }
+                    if den.settings.str("keyboard.style", "mac") == "mac" && !(mods.ctrl || mods.alt || mods.shift) {
+                        let ctrl = match raw {
+                            keysyms::KEY_z => Some('z'),
+                            keysyms::KEY_x => Some('x'),
+                            keysyms::KEY_c => Some('c'),
+                            keysyms::KEY_v => Some('v'),
+                            keysyms::KEY_a => Some('a'),
+                            _ => None,
+                        };
+                        if let Some(c) = ctrl {
+                            return FilterResult::Intercept(Some(Action::Ctrl(c)));
+                        }
+                    }
                     // Digits by their unshifted key, so Super+Shift+1 still reads as 1.
-                    if (keysyms::KEY_1..keysyms::KEY_1 + crate::state::WORKSPACES as u32).contains(&raw) {
+                    if (keysyms::KEY_1..keysyms::KEY_1 + den.workspaces() as u32).contains(&raw) {
                         let n = (raw - keysyms::KEY_1) as usize;
                         return FilterResult::Intercept(Some(if mods.shift { Action::MoveTo(n) } else { Action::Workspace(n) }));
                     }
@@ -152,6 +169,7 @@ impl Den {
                     Some(Action::CloseOverview) => self.toggle_overview(),
                     Some(Action::Spawn(cmd)) => self.spawn(cmd),
                     Some(Action::Screenshot) => self.screenshot(None),
+                    Some(Action::Ctrl(c)) => self.press_ctrl(c),
                     Some(Action::Workspace(n)) => self.switch_workspace(n),
                     Some(Action::MoveTo(n)) => {
                         if let Some(w) = keyboard.current_focus().and_then(|s| self.window_for(&s)) {
@@ -236,6 +254,34 @@ impl Den {
                 pointer.frame(self);
             }
 
+            InputEvent::GestureSwipeBegin { event } => {
+                self.gesture = Some(crate::settings::Gesture { fingers: event.fingers(), pinch: false, delta: Point::default(), scale: 1.0 });
+            }
+            InputEvent::GestureSwipeUpdate { event } => {
+                if let Some(g) = &mut self.gesture {
+                    g.delta += event.delta();
+                }
+            }
+            InputEvent::GesturePinchBegin { event } => {
+                self.gesture = Some(crate::settings::Gesture { fingers: event.fingers(), pinch: true, delta: Point::default(), scale: 1.0 });
+            }
+            InputEvent::GesturePinchUpdate { event } => {
+                if let Some(g) = &mut self.gesture {
+                    g.delta += event.delta();
+                    g.scale = event.scale();
+                }
+            }
+            InputEvent::GestureSwipeEnd { event } => {
+                if let Some(g) = self.gesture.take().filter(|_| !event.cancelled()) {
+                    self.gesture_done(g);
+                }
+            }
+            InputEvent::GesturePinchEnd { event } => {
+                if let Some(g) = self.gesture.take().filter(|_| !event.cancelled()) {
+                    self.gesture_done(g);
+                }
+            }
+
             _ => {}
         }
     }
@@ -249,6 +295,7 @@ impl Den {
             pointer.frame(self);
             return;
         }
+        self.hot_corner(pos);
         if self.overview_open() {
             self.overview_motion(pos);
             self.cursor_override = Some(CursorIcon::Default);

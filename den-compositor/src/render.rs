@@ -217,8 +217,8 @@ pub fn frame_elements(state: &Den, renderer: &mut GlesRenderer, ui: &Ui, output:
         dock + Point::from((x as f64, 0.0))
     };
     let map = layer_map_for_output(output);
-    let push_layers = |out: &mut Vec<DenElement>, renderer: &mut GlesRenderer, layers: [Layer; 2]| {
-        for layer in layers.into_iter().flat_map(|l| map.layers_on(l).rev()) {
+    let push_layers = |out: &mut Vec<DenElement>, renderer: &mut GlesRenderer, layers: &[Layer]| {
+        for layer in layers.iter().flat_map(|l| map.layers_on(*l).rev()) {
             if state.capturing && layer.namespace() == "den-shot" {
                 continue;
             }
@@ -233,9 +233,9 @@ pub fn frame_elements(state: &Den, renderer: &mut GlesRenderer, ui: &Ui, output:
     if primary && state.overview_open() {
         let mut out = overview::elements(state, renderer, ui);
         if state.overview_opening() {
-            push_layers(&mut out, renderer, [Layer::Overlay, Layer::Top]);
-            push_layers(&mut out, renderer, [Layer::Bottom, Layer::Background]);
+            push_layers(&mut out, renderer, &[Layer::Overlay, Layer::Top, Layer::Bottom]);
         }
+        push_layers(&mut out, renderer, &[Layer::Background]);
         return out;
     }
     let mut out = if primary { switcher::elements(state, renderer, ui, screen) } else { Vec::new() };
@@ -268,22 +268,23 @@ pub fn frame_elements(state: &Den, renderer: &mut GlesRenderer, ui: &Ui, output:
         out.extend(elems.into_iter().map(DenElement::Surface));
     }
     let focused = state.seat.get_keyboard().and_then(|k| k.current_focus());
+    let fx = (state.settings.num("windows.radius", 12.0, 0.0, 24.0) as i32, state.settings.bool("effects.shadows", true));
     let slide_x = state.slide.as_ref().map_or(0.0, |s| s.offset());
     for window in state.space.elements().rev() {
         let Some(loc) = state.space.element_location(window) else { continue };
         // Drawn relative to this screen, sliding in during a workspace switch.
         let loc = loc - origin + Point::from((slide_x.round() as i32, 0));
         let active = is_focused(window, focused.as_ref());
-        out.extend(window_elements(renderer, ui, window, loc, scale, active, state.anim_for(window), icon(window)));
+        out.extend(window_elements(renderer, ui, window, loc, scale, active, state.anim_for(window), icon(window), fx));
     }
     if let Some(slide) = &state.slide {
         let dx = (slide_x - slide.dir * slide.width).round() as i32;
         for (window, loc) in slide.outgoing.iter().filter(|(w, _)| w.alive()) {
-            out.extend(window_elements(renderer, ui, window, *loc - origin + Point::from((dx, 0)), scale, false, None, dock));
+            out.extend(window_elements(renderer, ui, window, *loc - origin + Point::from((dx, 0)), scale, false, None, dock, fx));
         }
     }
 
-    push_layers(&mut out, renderer, [Layer::Bottom, Layer::Background]);
+    push_layers(&mut out, renderer, &[Layer::Bottom, Layer::Background]);
     if (zoom - 1.0).abs() < 1e-4 {
         return above.into_iter().chain(out).collect();
     }
@@ -302,6 +303,7 @@ fn window_elements(
     active: bool,
     anim: Option<&crate::anim::WindowAnim>,
     dock: Point<f64, Logical>,
+    (radius, shadow): (i32, bool),
 ) -> Vec<DenElement> {
     let ssd = deco::is_ssd(window);
     let Some(anim) = anim else {
@@ -311,7 +313,7 @@ fn window_elements(
         if ssd {
             // The bar sits above the window, so draw order inside this window doesn't matter.
             let title = crate::windows::toplevel_info(window).map(|(_, t)| t).unwrap_or_default();
-            out.extend(deco::elements(renderer, window, loc, active, scale, &title));
+            out.extend(deco::elements(renderer, ui, window, loc, active, scale, &title, radius, shadow));
         }
         return out;
     };
@@ -327,8 +329,9 @@ fn window_elements(
     let mut out = ui.thumbnail(renderer, window, content, look.scale, None);
     if ssd {
         // shortcut: the title text and dots are left out for these few hundred ms; draw them scaled if it shows.
-        let bar_rect = Rectangle::new(top_left.to_i32_round(), Size::from((frame_size.w, bar as f64 * look.scale)).to_i32_round());
-        out.push(ui.rect(bar_rect, deco::bar_color(active), crate::ui::CLEAR, 0.0, 0.0));
+        let r = radius as f64 * look.scale;
+        let bar_rect = Rectangle::new(top_left.to_i32_round(), Size::from((frame_size.w, bar as f64 * look.scale + r)).to_i32_round());
+        out.push(ui.rect(bar_rect, deco::bar_color(active), crate::ui::CLEAR, 0.0, r as f32));
     }
     out
 }

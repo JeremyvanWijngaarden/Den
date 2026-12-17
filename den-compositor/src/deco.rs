@@ -7,7 +7,6 @@ use smithay::{
         allocator::Fourcc,
         renderer::element::{
             memory::{MemoryRenderBuffer, MemoryRenderBufferRenderElement},
-            solid::{SolidColorBuffer, SolidColorRenderElement},
             Kind,
         },
         renderer::gles::GlesRenderer,
@@ -17,7 +16,7 @@ use smithay::{
     utils::{Logical, Point, Rectangle, Scale, Transform},
 };
 
-use crate::render::DenElement;
+use crate::{render::DenElement, ui::{Cached, Ui}};
 
 pub const TITLE_H: i32 = 36;
 const DOT: i32 = 12;
@@ -35,6 +34,10 @@ const BAR_INACTIVE: [f32; 4] = [26.0, 30.0, 29.0, 0.9];
 /// Close, minimise, maximise.
 const DOTS_ACTIVE: [[u8; 3]; 3] = [[0xff, 0x5f, 0x57], [0xfe, 0xbc, 0x2e], [0x28, 0xc8, 0x40]];
 const DOT_INACTIVE: [u8; 3] = [0x4c, 0x52, 0x50];
+/// How far a window's shadow reaches past its frame, and how far it drops.
+const SHADOW: i32 = 24;
+const SHADOW_DROP: i32 = 6;
+const SHADOW_COLOR: [f32; 4] = [0.0, 0.0, 0.0, 0.35];
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Hit {
@@ -46,7 +49,8 @@ pub enum Hit {
 
 /// Per-window decoration buffers; each window needs its own so damage tracking sees distinct elements.
 struct Deco {
-    bar: SolidColorBuffer,
+    bar: Cached,
+    shadow: Cached,
     active: [MemoryRenderBuffer; 3],
     inactive: [MemoryRenderBuffer; 3],
     restore: Option<Point<i32, Logical>>,
@@ -58,7 +62,8 @@ struct Deco {
 impl Deco {
     fn new() -> Self {
         Self {
-            bar: SolidColorBuffer::default(),
+            bar: None,
+            shadow: None,
             active: DOTS_ACTIVE.map(dot),
             inactive: [DOT_INACTIVE; 3].map(dot),
             restore: None,
@@ -153,13 +158,20 @@ fn button_at(local: Point<f64, Logical>) -> Hit {
 }
 
 /// Render elements for one title bar, front to back (dots before the bar).
+/// `radius` rounds the bar's top corners and the shadow; the content's own corners stay square.
+// shortcut: client content is not clipped to the radius (needs a texture shader on every surface); GTK and most
+// SSD apps draw square content anyway, so only the bar and shadow follow windows.radius. Clip once Den has that shader.
+#[allow(clippy::too_many_arguments)]
 pub fn elements(
     renderer: &mut GlesRenderer,
+    ui: &Ui,
     window: &Window,
     loc: Point<i32, Logical>,
     active: bool,
     scale: Scale<f64>,
     title: &str,
+    radius: i32,
+    shadow: bool,
 ) -> Vec<DenElement> {
     let bar = bar_rect(window, loc);
     with_deco(window, |d| {
@@ -174,9 +186,6 @@ pub fn elements(
                 (key, buf, ((w as f32 / s).ceil() as i32, (h as f32 / s).ceil() as i32), (w, h))
             });
         }
-        let [r, g, b, a] = if active { BAR_ACTIVE } else { BAR_INACTIVE };
-        // Premultiplied alpha.
-        d.bar.update(bar.size, [r / 255.0 * a, g / 255.0 * a, b / 255.0 * a, a]);
         let dots = if active { &d.active } else { &d.inactive };
         let mut out: Vec<DenElement> = DOT_X
             .iter()
@@ -198,8 +207,17 @@ pub fn elements(
                 out.push(DenElement::Memory(e));
             }
         }
-        let pos = bar.loc.to_physical_precise_round(scale);
-        out.push(DenElement::Solid(SolidColorRenderElement::from_buffer(&d.bar, pos, scale, 1.0, Kind::Unspecified)));
+        // Reaching `radius` down behind the content, so only its top corners show round.
+        let behind = Rectangle::new(bar.loc, (bar.size.w, TITLE_H + radius).into());
+        out.push(ui.rect_in(&mut d.bar, behind, bar_color(active), crate::ui::CLEAR, 0.0, radius as f32, 0.0));
+        if shadow {
+            let frame = frame_rect(window, loc);
+            let area = Rectangle::new(
+                (frame.loc.x - SHADOW, frame.loc.y - SHADOW + SHADOW_DROP).into(),
+                (frame.size.w + 2 * SHADOW, frame.size.h + 2 * SHADOW).into(),
+            );
+            out.push(ui.rect_in(&mut d.shadow, area, SHADOW_COLOR, crate::ui::CLEAR, 0.0, (radius + SHADOW) as f32, SHADOW as f32));
+        }
         out
     })
 }

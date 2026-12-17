@@ -5,8 +5,10 @@ use gtk::prelude::*;
 use gtk::{gio, glib, Align};
 use gtk4_session_lock::Instance;
 use pam_client2::{conv_mock::Conversation, Context, Flag};
+use std::cell::RefCell;
+use std::rc::Rc;
 
-use crate::{button, hbox, icon, label, media, run, tick, vbox, DARK, FG, WIFI};
+use crate::{button, conf, hbox, icon, label, media, notify, run, tick, vbox, wallpaper, DARK, FG, WIFI};
 
 const KEYBOARD: &str = "M3 6h18v12H3zM7 10h.01M11 10h.01M15 10h.01M7 14h10";
 const ARROW: &str = "M5 12h14M13 6l6 6-6 6";
@@ -31,8 +33,11 @@ pub fn run_lock() -> glib::ExitCode {
         std::mem::forget(app.hold());
         let lock = Instance::new();
         let a = app.clone();
+        let paint: Option<Rc<dyn Fn() -> gtk::Widget>> = conf::with(|s| {
+            s.bool("wallpaper.lock", true).then(|| Rc::new(wallpaper::painter(&conf::wallpaper(s, conf::local_secs()))) as Rc<dyn Fn() -> gtk::Widget>)
+        });
         lock.connect_monitor(move |lock, monitor| {
-            let win = window(&a, lock);
+            let win = window(&a, lock, paint.as_deref());
             lock.assign_window_to_monitor(&win, monitor);
             win.present();
         });
@@ -40,8 +45,18 @@ pub fn run_lock() -> glib::ExitCode {
         let a = app.clone();
         lock.connect_failed(move |_| a.quit());
         let a = app.clone();
-        lock.connect_unlocked(move |_| a.quit());
+        let reader: Rc<RefCell<Option<gio::Subprocess>>> = Rc::default();
+        let r = reader.clone();
+        lock.connect_unlocked(move |_| {
+            if let Some(p) = r.borrow().as_ref() {
+                p.force_exit(); // or it keeps the sensor claimed
+            }
+            a.quit();
+        });
         lock.lock();
+        if conf::with(|s| s.bool("lock.fingerprint", false)) {
+            fingerprint(&lock, reader);
+        }
     });
     app.run_with_args::<&str>(&[])
 }
@@ -55,12 +70,50 @@ fn authenticate(user: &str, password: &str) -> bool {
     context.authenticate(Flag::NONE).is_ok()
 }
 
+/// Unlocks on a fingerprint match, beside the password. fprintd-verify stops after a few wrong
+/// fingers, so it starts again a few times; with no sensor it fails at once and that is it.
+fn fingerprint(lock: &Instance, reader: Rc<RefCell<Option<gio::Subprocess>>>) {
+    let lock = lock.clone();
+    glib::spawn_future_local(async move {
+        for _ in 0..5 {
+            let flags = gio::SubprocessFlags::STDOUT_SILENCE | gio::SubprocessFlags::STDERR_SILENCE;
+            let Ok(p) = gio::Subprocess::newv(&["fprintd-verify".as_ref()], flags) else { return };
+            *reader.borrow_mut() = Some(p.clone());
+            if p.wait_check_future().await.is_ok() {
+                lock.unlock();
+                return;
+            }
+        }
+    });
+}
+
+/// The notifications the shell left for the lock screen, newest first, at most `max`.
+fn lock_notes(text: &str, max: usize) -> Vec<(String, String)> {
+    text.lines()
+        .filter_map(|l| {
+            let mut parts = l.splitn(3, '\t');
+            let (app, summary, body) = (parts.next()?, parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+            let line = match (summary.is_empty(), body.is_empty()) {
+                (false, false) => format!("{summary} \u{2014} {body}"),
+                (true, true) => "Nieuwe melding".to_owned(),
+                _ => format!("{summary}{body}"),
+            };
+            (!app.is_empty()).then(|| (app.to_owned(), line))
+        })
+        .take(max)
+        .collect()
+}
+
 fn long_date(now: &glib::DateTime) -> String {
     let day = DAYS[(now.day_of_week() as usize + 6) % 7];
     format!("{day} {} {}", now.day_of_month(), MONTHS[now.month() as usize - 1])
 }
 
-fn window(app: &gtk::Application, lock: &Instance) -> gtk::ApplicationWindow {
+fn window(app: &gtk::Application, lock: &Instance, paint: Option<&dyn Fn() -> gtk::Widget>) -> gtk::ApplicationWindow {
+    let (show_clock, show_media, show_notes, show_user, finger) = conf::with(|s| {
+        let on = |k| s.bool(k, true);
+        (on("lock.clock"), on("lock.media"), on("lock.notifications") && on("notify.lock"), on("lock.user"), s.bool("lock.fingerprint", false))
+    });
     let win = gtk::ApplicationWindow::new(app);
     win.add_css_class("den");
     win.add_css_class("lock");
@@ -89,12 +142,41 @@ fn window(app: &gtk::Application, lock: &Instance) -> gtk::ApplicationWindow {
         date.set_text(&long_date(now));
         clock.set_text(&now.format("%H:%M").map(|s| s.to_string()).unwrap_or_default());
     });
+    clock_box.set_visible(show_clock);
     page.append(&clock_box);
 
-    let card = media(&win);
-    card.add_css_class("lock-media");
-    card.set_halign(Align::Center);
-    page.append(&card);
+    if show_media {
+        let card = media(&win);
+        card.add_css_class("lock-media");
+        card.set_halign(Align::Center);
+        page.append(&card);
+    }
+
+    if show_notes {
+        let list = vbox(8, "lock-notes");
+        list.set_halign(Align::Center);
+        page.append(&list);
+        let last = RefCell::new(String::new());
+        tick(move |_| {
+            let text = std::fs::read_to_string(notify::lock_file()).unwrap_or_default();
+            if *last.borrow() == text {
+                return;
+            }
+            while let Some(c) = list.first_child() {
+                list.remove(&c);
+            }
+            for (app, line) in lock_notes(&text, 3) {
+                let card = vbox(1, "note");
+                card.add_css_class("lock-note");
+                card.append(&label(&app, "note-title"));
+                let body = label(&line, "note-body");
+                body.set_ellipsize(gtk::pango::EllipsizeMode::End);
+                card.append(&body);
+                list.append(&card);
+            }
+            *last.borrow_mut() = text;
+        });
+    }
 
     let spacer = vbox(0, "");
     spacer.set_vexpand(true);
@@ -111,12 +193,14 @@ fn window(app: &gtk::Application, lock: &Instance) -> gtk::ApplicationWindow {
     avatar.set_halign(Align::Center);
     let who = label(&name, "lock-name");
     who.set_xalign(0.5);
+    avatar.set_visible(show_user);
+    who.set_visible(show_user);
     form.append(&avatar);
     form.append(&who);
 
     let field = hbox(8, "lock-field");
     let entry = gtk::PasswordEntry::new();
-    entry.set_property("placeholder-text", "Wachtwoord");
+    entry.set_property("placeholder-text", if finger { "Wachtwoord of vingerafdruk" } else { "Wachtwoord" });
     entry.set_hexpand(true);
     entry.add_css_class("lock-entry");
     entry.update_property(&[gtk::accessible::Property::Label("Wachtwoord")]);
@@ -181,7 +265,15 @@ fn window(app: &gtk::Application, lock: &Instance) -> gtk::ApplicationWindow {
     }
     page.append(&power);
 
-    win.set_child(Some(&page));
+    match paint {
+        Some(paint) => {
+            let over = gtk::Overlay::new();
+            over.set_child(Some(&paint()));
+            over.add_overlay(&page);
+            win.set_child(Some(&over));
+        }
+        None => win.set_child(Some(&page)),
+    }
     entry.grab_focus();
     win
 }
@@ -189,6 +281,12 @@ fn window(app: &gtk::Application, lock: &Instance) -> gtk::ApplicationWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notes_left_by_the_shell() {
+        let notes = lock_notes("Mail\tAnna\tHoi\nChat\tBob\t\n\tx\ty\nA\t\t\nB\tz\t\n", 3);
+        assert_eq!(notes, [("Mail".into(), "Anna \u{2014} Hoi".into()), ("Chat".into(), "Bob".into()), ("A".into(), "Nieuwe melding".into())]);
+    }
 
     #[test]
     fn dutch_long_date() {

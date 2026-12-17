@@ -10,8 +10,8 @@ use smithay::{
 
 use crate::{
     render::DenElement,
-    state::{window_id, Den, WORKSPACES},
-    ui::{grow, rgba, Ui, ACCENT, CLEAR, DARK, FG},
+    state::{window_id, Den},
+    ui::{grow, rgba, Ui, CLEAR, DARK, FG},
     windows::toplevel_info,
 };
 
@@ -94,11 +94,13 @@ impl Den {
 
     fn overview_layout(&self) -> Layout {
         let screen = self.screen();
-        let thumb_h = THUMB_W * screen.size.h / screen.size.w.max(1);
-        let n = WORKSPACES as i32;
-        let x0 = screen.loc.x + (screen.size.w - (n * THUMB_W + (n - 1) * STRIP_GAP)) / 2;
+        let n = self.workspaces() as i32;
+        // Up to nine workspaces: narrower miniatures when they would not fit side by side.
+        let thumb_w = THUMB_W.min((screen.size.w - 2 * STRIP_GAP - (n - 1) * STRIP_GAP) / n);
+        let thumb_h = thumb_w * screen.size.h / screen.size.w.max(1);
+        let x0 = screen.loc.x + (screen.size.w - (n * thumb_w + (n - 1) * STRIP_GAP)) / 2;
         let workspaces = (0..n)
-            .map(|i| Rectangle::new((x0 + i * (THUMB_W + STRIP_GAP), screen.loc.y + STRIP_TOP).into(), (THUMB_W, thumb_h).into()))
+            .map(|i| Rectangle::new((x0 + i * (thumb_w + STRIP_GAP), screen.loc.y + STRIP_TOP).into(), (thumb_w, thumb_h).into()))
             .collect();
         let top = STRIP_TOP + thumb_h + 90;
         let area = Rectangle::new((screen.loc.x + 100, screen.loc.y + top).into(), (screen.size.w - 200, screen.size.h - top - 50).into());
@@ -143,7 +145,7 @@ impl Den {
         self.switcher = None;
         // No client gets keys while the overview is up; Den handles Escape itself.
         keyboard.set_focus(self, None, SERIAL_COUNTER.next_serial());
-        self.overview = Some(Overview { focused, pointer, drag: None, opened: crate::anim::Timer::new(OPEN_MS) });
+        self.overview = Some(Overview { focused, pointer, drag: None, opened: crate::anim::Timer::new(if self.animations() { OPEN_MS } else { 0.0 }) });
     }
 
     /// Closes the overview and focuses `pick`, or what had focus before.
@@ -208,7 +210,9 @@ impl Den {
 pub fn elements(state: &Den, renderer: &mut GlesRenderer, ui: &Ui) -> Vec<DenElement> {
     let Some(ov) = &state.overview else { return Vec::new() };
     // Windows move from where they are to their slot; everything else fades in.
-    let (e, fade) = if state.reduce_motion {
+    let (e, fade) = if !state.animations() {
+        (1.0, 1.0)
+    } else if state.reduce_motion {
         (1.0, crate::anim::EASE_OUT.at(ov.opened.within(140.0)))
     } else {
         (crate::anim::OPEN.at(ov.opened.t()), crate::anim::EASE_OUT.at(ov.opened.t()))
@@ -216,6 +220,7 @@ pub fn elements(state: &Den, renderer: &mut GlesRenderer, ui: &Ui) -> Vec<DenEle
     let (windows_ui, ui) = (ui, &ui.with_alpha(fade as f32));
     let layout = state.overview_layout();
     let screen = state.screen();
+    let accent = state.accent();
     let mut out = Vec::new();
 
     // The dragged window follows the pointer, above everything.
@@ -249,13 +254,13 @@ pub fn elements(state: &Den, renderer: &mut GlesRenderer, ui: &Ui) -> Vec<DenEle
             let pill_w = l.size.w + 24;
             let pill = Rectangle::new((rect.loc.x + (rect.size.w - pill_w) / 2, rect.loc.y + rect.size.h + 12).into(), (pill_w, l.size.h + 10).into());
             out.extend(ui.draw_label(renderer, &l, (pill.loc.x + 12, pill.loc.y + 5).into()));
-            let fill = if focused { ACCENT } else { rgba(20, 26, 24, 0.75) };
+            let fill = if focused { accent } else { rgba(20, 26, 24, 0.75) };
             out.push(ui.rect(pill, fill, CLEAR, 0.0, pill.size.h as f32 / 2.0));
         }
 
         if focused {
-            out.push(ui.rect(grow(*rect, 3), CLEAR, ACCENT, 3.0, 12.0));
-            out.push(ui.rect(grow(*rect, 9), CLEAR, [ACCENT[0], ACCENT[1], ACCENT[2], 0.2], 6.0, 18.0));
+            out.push(ui.rect(grow(*rect, 3), CLEAR, accent, 3.0, 12.0));
+            out.push(ui.rect(grow(*rect, 9), CLEAR, [accent[0], accent[1], accent[2], 0.2], 6.0, 18.0));
         } else {
             out.push(ui.rect(grow(*rect, 1), CLEAR, rgba(255, 255, 255, 0.12), 1.0, 12.0));
         }
@@ -266,13 +271,13 @@ pub fn elements(state: &Den, renderer: &mut GlesRenderer, ui: &Ui) -> Vec<DenEle
     }
 
     // Workspace strip: live miniatures of every workspace.
-    let strip_scale = THUMB_W as f64 / screen.size.w.max(1) as f64;
+    let strip_scale = layout.workspaces.first().map_or(0.0, |ws| ws.size.w as f64 / screen.size.w.max(1) as f64);
     for (n, ws) in layout.workspaces.iter().enumerate() {
         let current = n == state.workspace;
-        if let Some(l) = ui.label(&format!("Werkruimte {}", n + 1), 13.0, FG, THUMB_W) {
-            out.extend(ui.draw_label(renderer, &l, (ws.loc.x + (THUMB_W - l.size.w) / 2, ws.loc.y + ws.size.h + 8).into()));
+        if let Some(l) = ui.label(&format!("Werkruimte {}", n + 1), 13.0, FG, ws.size.w) {
+            out.extend(ui.draw_label(renderer, &l, (ws.loc.x + (ws.size.w - l.size.w) / 2, ws.loc.y + ws.size.h + 8).into()));
         }
-        let ring = if current { ACCENT } else { rgba(255, 255, 255, 0.12) };
+        let ring = if current { accent } else { rgba(255, 255, 255, 0.12) };
         out.push(ui.rect(*ws, CLEAR, ring, 2.0, 12.0));
         let mini = |w: &Window, loc: Point<i32, Logical>| {
             let at = ws.loc + (loc - screen.loc).to_f64().upscale(strip_scale).to_i32_round();
@@ -289,7 +294,11 @@ pub fn elements(state: &Den, renderer: &mut GlesRenderer, ui: &Ui) -> Vec<DenEle
         out.push(ui.rect(*ws, rgba(0x17, 0x35, 0x2d, 1.0), CLEAR, 0.0, 12.0));
     }
 
-    out.push(ui.rect(screen, BACKGROUND, CLEAR, 0.0, 0.0));
+    // The wallpaper (the shell's background layer, drawn behind this) shows through, dimmed.
+    // shortcut: a heavy dim stands in for blur; add a real blur pass when Den gets one (effects.blur).
+    let blur = state.settings.bool("effects.blur", true) && state.settings.bool("wallpaper.overview_blur", true);
+    let [r, g, b, _] = BACKGROUND;
+    out.push(ui.rect(screen, [r, g, b, if blur { 0.9 } else { 0.55 }], CLEAR, 0.0, 0.0));
     out
 }
 

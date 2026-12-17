@@ -4,6 +4,7 @@ use smithay::wayland::seat::WaylandFocus;
 use std::{
     collections::HashMap,
     ffi::OsString,
+    time::Duration,
     sync::{
         atomic::{AtomicU32, Ordering},
         Arc,
@@ -23,7 +24,7 @@ use smithay::{
     },
     output::Output,
     reexports::{
-        calloop::{generic::Generic, EventLoop, Interest, LoopSignal, Mode, PostAction},
+        calloop::{generic::Generic, timer::{TimeoutAction, Timer}, EventLoop, Interest, LoopSignal, Mode, PostAction},
         wayland_protocols::xdg::{decoration::zv1::server::zxdg_toplevel_decoration_v1, shell::server::xdg_toplevel},
         wayland_server::{
             backend::{ClientData, ClientId, DisconnectReason},
@@ -58,8 +59,6 @@ use smithay::{
 };
 
 use crate::deco::{self, TITLE_H};
-
-pub const WORKSPACES: usize = 4;
 
 pub struct Den {
     pub start_time: std::time::Instant,
@@ -111,6 +110,18 @@ pub struct Den {
     pub grabbed: Vec<PopupSurface>,
     /// Layout name shown on the lock screen.
     pub layout_name: String,
+    /// settings.conf as of start-up or the last ReloadSettings.
+    pub settings: den_ipc::settings::Settings,
+    /// The DRM backend applies screen and input settings when this rings (see `reload_settings`).
+    pub reload: Option<smithay::reexports::calloop::ping::Ping>,
+    pub last_input: std::time::Instant,
+    /// Idle: the DRM backend switches the screens off while this is set.
+    pub screens_off: bool,
+    /// Surfaces (video players) that keep the screens on.
+    pub inhibitors: Vec<WlSurface>,
+    /// The screen corner the pointer is in, so it fires once per visit.
+    pub hot_corner: Option<&'static str>,
+    pub gesture: Option<crate::settings::Gesture>,
 
     pub compositor_state: CompositorState,
     pub xdg_shell_state: XdgShellState,
@@ -126,6 +137,7 @@ pub struct Den {
     pub dmabuf_state: DmabufState,
     pub _fractional_scale_state: smithay::wayland::fractional_scale::FractionalScaleManagerState,
     pub _viewporter_state: smithay::wayland::viewporter::ViewporterState,
+    pub _idle_inhibit_state: smithay::wayland::idle_inhibit::IdleInhibitManagerState,
 }
 
 impl Den {
@@ -133,12 +145,14 @@ impl Den {
         let dh = display.handle();
         let mut seat_state = SeatState::new();
         let mut seat: Seat<Self> = seat_state.new_wl_seat(&dh, "seat0");
+        let settings = den_ipc::settings::Settings::load();
+        let (rate, delay) = crate::settings::repeat(&settings);
         let mut layout = crate::keyboard::Layout::load();
         tracing::info!("keyboard layout {layout:?}");
-        if let Err(e) = seat.add_keyboard(layout.xkb(), 200, 25) {
+        if let Err(e) = seat.add_keyboard(layout.xkb(), delay, rate) {
             // A typo in keyboard.conf must not leave Den without a keyboard.
             tracing::warn!("keyboard layout {layout:?} does not load ({e:?}), using US");
-            seat.add_keyboard(Default::default(), 200, 25).expect("keyboard");
+            seat.add_keyboard(Default::default(), delay, rate).expect("keyboard");
             layout = crate::keyboard::Layout { layout: "us".into(), ..Default::default() };
         }
         seat.add_pointer();
@@ -161,6 +175,12 @@ impl Den {
                 Ok(PostAction::Continue)
             })
             .expect("display source");
+        handle
+            .insert_source(Timer::from_duration(Duration::from_secs(1)), |_, _, state| {
+                state.idle_tick();
+                TimeoutAction::ToDuration(Duration::from_secs(1))
+            })
+            .expect("idle timer");
 
         Self {
             start_time: std::time::Instant::now(),
@@ -199,6 +219,14 @@ impl Den {
             reduce_motion: crate::anim::saved_reduce_motion(),
             grabbed: Vec::new(),
             layout_name: layout.name(),
+            settings,
+            reload: None,
+            last_input: std::time::Instant::now(),
+            screens_off: false,
+            inhibitors: Vec::new(),
+            hot_corner: None,
+            gesture: None,
+            _idle_inhibit_state: smithay::wayland::idle_inhibit::IdleInhibitManagerState::new::<Self>(&dh),
             // Only the lock screen Den starts itself may lock or unlock.
             session_lock_state: SessionLockManagerState::new::<Self, _>(&dh, |client| {
                 client.get_data::<ClientState>().is_some_and(|c| c.locker)
@@ -279,6 +307,7 @@ impl Den {
         self.dirty = true;
         match cmd {
             den_ipc::Command::Lock => self.lock_session(),
+            den_ipc::Command::ReloadSettings => self.reload_settings(),
             _ if self.is_locked() => {}
             den_ipc::Command::Focus(id) => self.activate(id),
             den_ipc::Command::Workspace(n) => self.switch_workspace(n),
@@ -771,6 +800,16 @@ delegate_cursor_shape!(Den);
 impl smithay::wayland::fractional_scale::FractionalScaleHandler for Den {}
 smithay::delegate_fractional_scale!(Den);
 smithay::delegate_viewporter!(Den);
+
+impl smithay::wayland::idle_inhibit::IdleInhibitHandler for Den {
+    fn inhibit(&mut self, surface: WlSurface) {
+        self.inhibitors.push(surface);
+    }
+    fn uninhibit(&mut self, surface: WlSurface) {
+        self.inhibitors.retain(|s| *s != surface);
+    }
+}
+smithay::delegate_idle_inhibit!(Den);
 
 /// The size an X11 window had before it was maximised (Wayland apps remember their own).
 struct RestoreSize(std::cell::Cell<Option<smithay::utils::Size<i32, Logical>>>);
