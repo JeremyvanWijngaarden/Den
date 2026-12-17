@@ -254,3 +254,18 @@ window.den .tray-chevron { min-width: 22px; min-height: 26px; padding: 0; border
 .dock.side .dock-sep { min-height: 1px; margin: 5px 0 8px; }
 window.lock .lock-notes { margin-top: 16px; }
 window.den.lock .lock-note { min-width: 340px; background-color: rgba(20, 30, 27, 0.45); border: 1px solid rgba(255, 255, 255, 0.12); }
+
+/* ---- polkit: admin password (power-menu panel) ---- */
+window.den .power.auth { min-width: 440px; }
+.auth-icon { min-width: 40px; min-height: 40px; border-radius: 20px; background-color: rgba(255, 255, 255, 0.12); }
+.auth-cmd { font-family: monospace; font-size: 11px; color: #c3cbc7; padding: 8px 12px; border-radius: 10px; background-color: rgba(0, 0, 0, 0.25); }
+.auth-field { min-height: 40px; padding: 0 12px 0 16px; border-radius: 20px; background-color: rgba(255, 255, 255, 0.08); border: 1px solid rgba(255, 255, 255, 0.16); }
+window.den .auth-field:focus-within { border-color: #6fbf9a; }
+window.den .auth-field entry, window.den .auth-field entry:focus-within, window.den .auth-field entry > text {
+  background: none; border: none; box-shadow: none; outline: none; color: #ecefed; font-size: 14px; min-height: 0; padding: 0; }
+.auth-hint { font-size: 12px; color: #b3bbb7; min-height: 16px; }
+.auth-hint.error { color: #f0897a; }
+window.den button.auth-btn { padding: 8px 18px; border-radius: 12px; background-color: rgba(255, 255, 255, 0.08); color: #ecefed; font-weight: 600; }
+window.den button.auth-btn:hover { background-color: rgba(255, 255, 255, 0.14); }
+window.den button.auth-btn.primary { background-color: #6fbf9a; color: #0d211d; }
+window.den button.auth-btn:disabled { opacity: 0.5; }

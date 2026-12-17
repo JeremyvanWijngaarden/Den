@@ -7,6 +7,7 @@ mod lock;
 mod notify;
 mod osd;
 mod panels;
+mod polkit;
 mod shot;
 mod tray;
 mod wallpaper;
@@ -70,6 +71,7 @@ fn main() -> glib::ExitCode {
             load_css();
             follow_theme();
             wallpaper::start(app);
+            polkit::start(app);
             let hub = Hub::connect();
             hub.on_change(|state| REDUCE.set(state.reduce_motion));
             let notes = notify::Notes::start(app);

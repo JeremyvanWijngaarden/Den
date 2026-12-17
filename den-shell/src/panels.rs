@@ -12,7 +12,7 @@ const FILE: &str = "M7 3h7l4 4v14H7zM14 3v4h4";
 const GLOBE: &str = "M12 3a9 9 0 1 0 0 18a9 9 0 1 0 0-18M3 12h18";
 
 /// A panel in the middle of the screen that takes the keyboard and closes on Escape.
-fn centred_panel(app: &gtk::Application, namespace: &str) -> gtk::ApplicationWindow {
+pub(crate) fn centred_panel(app: &gtk::Application, namespace: &str) -> gtk::ApplicationWindow {
     let win = layer_window(app, namespace, Layer::Overlay, &[]);
     win.set_keyboard_mode(KeyboardMode::Exclusive);
     let keys = gtk::EventControllerKey::new();
